@@ -323,6 +323,10 @@ public class ProxyRequestHandler
                         throw new ProxyException("Backend request outcome is uncertain", failure);
                     }
                     Response result = transactionAwareness.completionPhase(() -> {
+                        Optional<Response> authenticationFailure = transactionAwareness.recordPooledStatementAuthenticationFailure(context, response);
+                        if (authenticationFailure.isPresent()) {
+                            return authenticationFailure.orElseThrow();
+                        }
                         ProxyResponse recorded = transactionAwareness.recordResponse(context, response);
                         if (request.getMethod().equals(HttpMethod.POST)) {
                             recorded = recordBackendForQueryId(request, recorded, context.username(), destination);

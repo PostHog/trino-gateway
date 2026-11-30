@@ -121,4 +121,16 @@ final class TestLbTokenUtil
                 .sign(lbKeyProvider.signingAlgorithm());
         assertThat(LbTokenUtil.validateToken(validExpiringToken, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)).isTrue();
     }
+
+    @Test
+    void testRequireExpirationRejectsNullExpClaim()
+    {
+        String token = JWT.create()
+                .withIssuer(SessionCookie.SELF_ISSUER_ID)
+                .withSubject("test")
+                .withNullClaim("exp")
+                .sign(lbKeyProvider.signingAlgorithm());
+
+        assertThat(LbTokenUtil.validateToken(token, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)).isFalse();
+    }
 }

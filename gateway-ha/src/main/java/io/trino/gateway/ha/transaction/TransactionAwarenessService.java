@@ -706,6 +706,23 @@ public class TransactionAwarenessService
         return recordResponse(context.admission, context.method, context.requestUri, response);
     }
 
+    public Optional<Response> recordPooledStatementAuthenticationFailure(RequestContext context, ProxyResponse response)
+    {
+        if (!poolConfig.isEnabled() || !poolConfig.hasVerifiedTenantIdentity() ||
+                context.admission == null || context.admission.backend().poolId() == null ||
+                !context.method.equals("POST") || !statementPaths.contains(context.requestUri) || response.statusCode() != 401) {
+            return Optional.empty();
+        }
+        context.responseReceived = true;
+        return guarded(() -> {
+            if (!isAuthenticationRejection(response)) {
+                return Optional.empty();
+            }
+            store.rejectAdmission(context.admission.id());
+            return Optional.of(statementAuthenticationFailure());
+        });
+    }
+
     private ProxyResponse recordResponse(Admission admission, String method, String requestUri, ProxyResponse response)
     {
         if (admission == null) {
@@ -731,9 +748,7 @@ public class TransactionAwarenessService
                 }
                 return response;
             }
-            if ((response.statusCode() == 401 || response.statusCode() == 403) &&
-                    responseHeader(response, "X-Trino-Started-Transaction-Id").isEmpty() && responseHeader(response, "X-Trino-Clear-Transaction-Id").isEmpty() &&
-                    !response.body().stripLeading().startsWith("{")) {
+            if ((response.statusCode() == 401 || response.statusCode() == 403) && isAuthenticationRejection(response)) {
                 store.rejectAdmission(admission.id());
                 return response;
             }
@@ -1111,15 +1126,25 @@ public class TransactionAwarenessService
         }
     }
 
-    // Matches the coordinator's Basic authentication challenge so callers cannot distinguish an
-    // unadmitted or unknown tenant principal from an invalid password before authentication.
+    private static boolean isAuthenticationRejection(ProxyResponse response)
+    {
+        return responseHeader(response, "X-Trino-Started-Transaction-Id").isEmpty() &&
+                responseHeader(response, "X-Trino-Clear-Transaction-Id").isEmpty() &&
+                !response.body().stripLeading().startsWith("{");
+    }
+
     private static WebApplicationException tenantNotAdmittedError()
     {
-        return new WebApplicationException(Response.status(401)
+        return new WebApplicationException(statementAuthenticationFailure());
+    }
+
+    private static Response statementAuthenticationFailure()
+    {
+        return Response.status(401)
                 .type("text/plain")
                 .header("WWW-Authenticate", "Basic realm=\"Trino\"")
                 .entity("Access Denied")
-                .build());
+                .build();
     }
 
     private static WebApplicationException classifiedRoutingError(int status, String code, String message)
