@@ -13,10 +13,17 @@
  */
 package io.trino.gateway.ha.config;
 
+import io.airlift.units.Duration;
+
+import static java.util.Objects.requireNonNull;
+
 public class FormAuthConfiguration
 {
+    public static final Duration DEFAULT_TOKEN_EXPIRATION = Duration.valueOf("24h");
+
     private SelfSignKeyPairConfiguration selfSignKeyPair;
     private String ldapConfigPath;
+    private Duration tokenExpiration = DEFAULT_TOKEN_EXPIRATION;
 
     public FormAuthConfiguration(SelfSignKeyPairConfiguration selfSignKeyPair, String ldapConfigPath)
     {
@@ -44,5 +51,19 @@ public class FormAuthConfiguration
     public void setLdapConfigPath(String ldapConfigPath)
     {
         this.ldapConfigPath = ldapConfigPath;
+    }
+
+    public Duration getTokenExpiration()
+    {
+        return this.tokenExpiration;
+    }
+
+    public void setTokenExpiration(Duration tokenExpiration)
+    {
+        requireNonNull(tokenExpiration, "tokenExpiration is null");
+        if (tokenExpiration.toMillis() <= 0) {
+            throw new IllegalArgumentException("tokenExpiration must be positive");
+        }
+        this.tokenExpiration = tokenExpiration;
     }
 }

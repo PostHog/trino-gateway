@@ -19,6 +19,7 @@ import com.auth0.jwt.exceptions.JWTCreationException;
 import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import io.airlift.log.Logger;
+import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.FormAuthConfiguration;
 import io.trino.gateway.ha.config.LdapConfiguration;
 import io.trino.gateway.ha.config.UserConfiguration;
@@ -26,13 +27,20 @@ import io.trino.gateway.ha.domain.Result;
 import io.trino.gateway.ha.domain.request.RestLoginRequest;
 import io.trino.gateway.ha.security.util.BasicCredentials;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
+import static java.util.Objects.requireNonNull;
 
 public class LbFormAuthManager
 {
@@ -44,16 +52,36 @@ public class LbFormAuthManager
     private final Map<String, UserConfiguration> presetUsers;
     private final Map<String, String> pagePermissions;
     private final LbLdapClient lbLdapClient;
+    private final long tokenExpirationMillis;
+    private final Clock clock;
 
     public LbFormAuthManager(
             FormAuthConfiguration configuration,
             Map<String, UserConfiguration> presetUsers,
             Map<String, String> pagePermissions)
     {
+        this(configuration, presetUsers, pagePermissions, Clock.systemUTC());
+    }
+
+    LbFormAuthManager(
+            FormAuthConfiguration configuration,
+            Map<String, UserConfiguration> presetUsers,
+            Map<String, String> pagePermissions,
+            Clock clock)
+    {
         this.presetUsers = presetUsers;
         this.pagePermissions = pagePermissions.entrySet().stream()
                 .filter(entry -> entry.getValue() != null)
                 .collect(toImmutableMap(entry -> entry.getKey().toUpperCase(ENGLISH), Map.Entry::getValue));
+        this.clock = requireNonNull(clock, "clock is null");
+
+        Duration configuredExpiration = configuration != null && configuration.getTokenExpiration() != null
+                ? configuration.getTokenExpiration()
+                : FormAuthConfiguration.DEFAULT_TOKEN_EXPIRATION;
+        if (configuredExpiration.toMillis() <= 0) {
+            throw new IllegalArgumentException("tokenExpiration must be positive");
+        }
+        this.tokenExpirationMillis = configuredExpiration.toMillis();
 
         if (configuration != null) {
             this.lbKeyProvider = new LbKeyProvider(configuration
@@ -104,7 +132,7 @@ public class LbFormAuthManager
         try {
             DecodedJWT jwt = JWT.decode(idToken);
 
-            if (LbTokenUtil.validateToken(idToken, lbKeyProvider.publicKey(), jwt.getIssuer(), Optional.empty())) {
+            if (LbTokenUtil.validateToken(idToken, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)) {
                 return Optional.of(jwt.getClaims());
             }
         }
@@ -122,11 +150,15 @@ public class LbFormAuthManager
             Algorithm algorithm = lbKeyProvider.signingAlgorithm();
 
             Map<String, Object> headers = Map.of("alg", lbKeyProvider.jwtAlgorithmName());
+            Instant now = clock.instant();
+            Instant expiresAt = now.plusMillis(tokenExpirationMillis);
 
             token = JWT.create()
                     .withHeader(headers)
                     .withIssuer(SessionCookie.SELF_ISSUER_ID)
                     .withSubject(username)
+                    .withIssuedAt(Date.from(now))
+                    .withExpiresAt(Date.from(expiresAt))
                     .sign(algorithm);
         }
         catch (JWTCreationException exception) {
@@ -148,11 +180,30 @@ public class LbFormAuthManager
 
         if (presetUsers != null) {
             UserConfiguration user = presetUsers.get(credentials.username());
-            return user != null
-                    && user.password().equals(credentials.password());
+            if (user == null) {
+                constantTimeEquals("", credentials.password());
+                return false;
+            }
+            return constantTimeEquals(user.password(), credentials.password());
         }
 
         return false;
+    }
+
+    private static boolean constantTimeEquals(String expected, String actual)
+    {
+        if (expected == null || actual == null) {
+            return false;
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] expectedHash = digest.digest(expected.getBytes(UTF_8));
+            byte[] actualHash = digest.digest(actual.getBytes(UTF_8));
+            return MessageDigest.isEqual(expectedHash, actualHash);
+        }
+        catch (NoSuchAlgorithmException e) {
+            throw new AssertionError("SHA-256 algorithm not available", e);
+        }
     }
 
     public List<String> processPagePermissions(List<String> roles)

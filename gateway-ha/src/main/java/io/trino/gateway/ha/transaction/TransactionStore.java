@@ -180,14 +180,25 @@ public final class TransactionStore
 
     public Admission admitTransaction(String transactionId, String ownerHash)
     {
+        return admitTransaction(transactionId, ownerHash, null);
+    }
+
+    public Admission admitTransaction(String transactionId, String ownerHash, @Nullable TenantGate gate)
+    {
         return jdbi.inReadCommittedTransaction(handle -> {
             TransactionBinding initial = findTransaction(handle, transactionId).orElseThrow(() -> missing("transaction"));
+            if (initial.backend().poolId() != null) {
+                lockRoute(handle, initial.backend().poolId(), false);
+            }
             BackendRef backend = shareKnownIncarnation(handle, initial.backend());
             lockIdentity(handle, TRANSACTION_LOCK_NAMESPACE, transactionId);
             TransactionBinding binding = findTransaction(handle, transactionId).orElseThrow(() -> missing("transaction"));
             checkOwner(binding.ownerHash(), ownerHash);
             check(binding.state().equals("OPEN"), ErrorCode.CONFLICT, "Transaction is closed");
             checkNotSealed(handle, backend);
+            if (backend.poolId() != null) {
+                checkTenantAdmitted(handle, backend.poolId(), gate);
+            }
             return insertAdmission(handle, backend, ownerHash, transactionId, null);
         });
     }
@@ -767,12 +778,12 @@ public final class TransactionStore
 
     /**
      * Deny-only admission restriction. It never grants access: the coordinator still verifies the
-     * credential and its authorization policy still refuses impersonation. It only refuses to
-     * dispatch new independent work whose claimed tenant is not admitted, and fails closed when the
-     * claim names no admitted tenant at all.
+     * credential and its authorization policy still refuses impersonation. It refuses to dispatch
+     * new statements (both independent statements and statements inside an open transaction) whose
+     * claimed tenant is not admitted, and fails closed when the claim names no admitted tenant at all.
      * <p>
-     * Query continuations and statements inside an already bound transaction are not restricted here,
-     * so work that was already dispatched stays pinned and observable.
+     * Query result continuations are not restricted here, so work that was already dispatched stays
+     * pinned and observable.
      */
     private static void checkTenantAdmitted(Handle handle, String poolId, @Nullable TenantGate gate)
     {

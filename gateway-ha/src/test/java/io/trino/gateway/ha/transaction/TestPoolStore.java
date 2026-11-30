@@ -1264,6 +1264,36 @@ class TestPoolStore
     }
 
     @Test
+    void revokedTenantIsRejectedInsideAnOpenTransaction()
+    {
+        first.configurePool(POOL, guard("op-tx-gate", "configure"), new PoolSpec("POOLED", 3, 3, 1, 1, "r-1", true), true);
+        serving("i-1");
+        serving("i-2");
+        serving("i-3");
+        first.publishTenantPrincipals(POOL, "org-1", guard("op-tx-publish", "publish"), "rev-1", List.of("warehouse-one", "warehouse-one.alice"));
+        admitServiceTenant("org-1", "rev-1");
+
+        TransactionStore.TenantGate gate = new TransactionStore.TenantGate("warehouse-one.alice");
+        TransactionStore.Admission start = transactions.admitPooledMember(POOL, "backend-i-1", "owner", gate);
+        String txId = "00000000-0000-0000-0000-000000000099";
+        transactions.recordResponse(start.id(), new ResponseObservation("20260918_120000_00099_abcde", txId, false, false, 120));
+
+        // While admitted, an in-transaction statement with the tenant's gate succeeds.
+        TransactionStore.Admission whileAdmitted = transactions.admitTransaction(txId, "owner", gate);
+        assertThat(whileAdmitted.backend().name()).isEqualTo("backend-i-1");
+        transactions.recordResponse(whileAdmitted.id(), new ResponseObservation("20260918_120000_00100_abcde", null, false, true, 0));
+
+        // Missing gate fails closed when tenant admission is enabled.
+        assertThatThrownBy(() -> transactions.admitTransaction(txId, "owner"))
+                .isInstanceOfSatisfying(TransactionStore.StoreException.class, failure -> assertThat(failure.code()).isEqualTo(TransactionStore.ErrorCode.TENANT_NOT_ADMITTED));
+
+        // After revocation, further statements inside the already-open transaction are rejected.
+        second.revokeTenant(POOL, "org-1", guard("op-tx-revoke", "revoke"), "tenant revoked");
+        assertThatThrownBy(() -> transactions.admitTransaction(txId, "owner", gate))
+                .isInstanceOfSatisfying(TransactionStore.StoreException.class, failure -> assertThat(failure.code()).isEqualTo(TransactionStore.ErrorCode.TENANT_NOT_ADMITTED));
+    }
+
+    @Test
     void rootReplacementAndReplayKeepOneAtomicTenantMapping()
     {
         first.configurePool(POOL, guard("op-root-gate", "configure"), new PoolSpec("POOLED", 3, 3, 1, 1, "r-1", true), true);

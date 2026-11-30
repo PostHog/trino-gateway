@@ -553,12 +553,12 @@ class TestPooledRouting
         // A request to another warehouse's host presents the same user name. The coordinator qualifies
         // before it authenticates and checks only "warehouse-b.warehouse-bare", so the admitted bare
         // mapping says nothing about this request. The unmapped qualified principal must fail closed.
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("warehouse-bare", "warehouse-b." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("warehouse-bare", "warehouse-b." + DOMAIN, Map.of()));
         assertThat(admissionCount()).isZero();
 
         // Publishing it for a tenant whose publication has not completed still refuses.
         publishPrincipals("org-b", "warehouse-b", "warehouse-b.warehouse-bare");
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("warehouse-bare", "warehouse-b." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("warehouse-bare", "warehouse-b." + DOMAIN, Map.of()));
 
         // Only admitting that tenant lets the qualified principal through.
         admitTenant("org-b");
@@ -591,12 +591,12 @@ class TestPooledRouting
         probeSucceeds();
 
         // Nothing published for this principal: unknown fails closed, with no durable admission left.
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("alice", "warehouse-one." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("alice", "warehouse-one." + DOMAIN, Map.of()));
         assertThat(admissionCount()).isZero();
 
         // Published, but its tenant's publication has not completed yet.
         publishPrincipals("org-7", "warehouse-one", "warehouse-one.alice", "warehouse-one.bob");
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("alice", "warehouse-one." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("alice", "warehouse-one." + DOMAIN, Map.of()));
 
         admitTenant("org-7");
         // The qualified principal is published, so the request is dispatched.
@@ -606,7 +606,7 @@ class TestPooledRouting
         assertThat(resolveAs("bob", "warehouse-one." + DOMAIN, Map.of()).routingDestination().clusterHost())
                 .isEqualTo("http://i-1.example.test");
         // A user of that warehouse that was never published stays refused.
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("carol", "warehouse-one." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("carol", "warehouse-one." + DOMAIN, Map.of()));
     }
 
     @Test
@@ -640,7 +640,7 @@ class TestPooledRouting
 
         // The credential belongs to a tenant whose publication has not completed. Naming an admitted
         // principal in a user header is not evidence of authentication and changes nothing.
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs(
+        expectTenantAuthChallenge(() -> resolveAs(
                 "mallory",
                 "warehouse-three." + DOMAIN,
                 Map.of("X-Trino-User", List.of("warehouse-two.alice"), "X-Trino-Original-User", List.of("warehouse-two.alice"))));
@@ -676,7 +676,7 @@ class TestPooledRouting
         // qualified form must not become a candidate.
         publishPrincipals("org-7", "internal", "internal.alice");
         admitTenant("org-7");
-        expectStatus(403, "TENANT_NOT_ADMITTED", () -> resolveAs("alice", "internal." + DOMAIN, Map.of()));
+        expectTenantAuthChallenge(() -> resolveAs("alice", "internal." + DOMAIN, Map.of()));
     }
 
     @Test
@@ -968,6 +968,16 @@ class TestPooledRouting
         assertThatThrownBy(action::run).isInstanceOfSatisfying(WebApplicationException.class, failure -> {
             assertThat(failure.getResponse().getStatus()).isEqualTo(status);
             assertThat(failure.getResponse().getHeaderString("X-Trino-Gateway-Error")).isEqualTo(code);
+        });
+    }
+
+    private static void expectTenantAuthChallenge(Runnable action)
+    {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(WebApplicationException.class, failure -> {
+            assertThat(failure.getResponse().getStatus()).isEqualTo(401);
+            assertThat(failure.getResponse().getHeaderString("WWW-Authenticate")).isEqualTo("Basic realm=\"Trino\"");
+            assertThat(failure.getResponse().getHeaderString("X-Trino-Gateway-Error")).isNull();
+            assertThat(failure.getResponse().getEntity()).isEqualTo("Access Denied");
         });
     }
 

@@ -15,9 +15,11 @@ package io.trino.gateway.ha.security;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.interfaces.Claim;
+import com.auth0.jwt.interfaces.DecodedJWT;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
+import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.FormAuthConfiguration;
 import io.trino.gateway.ha.config.SelfSignKeyPairConfiguration;
 import io.trino.gateway.ha.config.UserConfiguration;
@@ -32,6 +34,10 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 import org.mockito.Mockito;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -276,6 +282,90 @@ final class TestLbAuthenticator
         Map data = (Map) r.getData();
         String token = (String) data.get("token");
         log.info(token);
-        JWT.decode(token);
+        DecodedJWT decoded = JWT.decode(token);
+        assertThat(decoded.getIssuedAtAsInstant()).isNotNull();
+        assertThat(decoded.getExpiresAtAsInstant()).isNotNull();
+        assertThat(decoded.getExpiresAtAsInstant()).isAfter(decoded.getIssuedAtAsInstant());
+        assertThat(lbFormAuthManager.getClaimsFromIdToken(token)).isPresent();
+    }
+
+    @Test
+    void testFormAuthRejectsTokenWithoutExpirationOrWrongIssuer()
+    {
+        SelfSignKeyPairConfiguration keyPair = new SelfSignKeyPairConfiguration(
+                "src/test/resources/auth/test_private_key.pem",
+                "src/test/resources/auth/test_public_key.pem");
+        FormAuthConfiguration formAuthConfig = new FormAuthConfiguration();
+        formAuthConfig.setSelfSignKeyPair(keyPair);
+        LbFormAuthManager lbFormAuthManager = new LbFormAuthManager(formAuthConfig, ImmutableMap.of(), new HashMap<>());
+        LbKeyProvider keyProvider = new LbKeyProvider(keyPair);
+
+        String nonExpiringToken = JWT.create()
+                .withHeader(Map.of("alg", keyProvider.jwtAlgorithmName()))
+                .withIssuer(SessionCookie.SELF_ISSUER_ID)
+                .withSubject("user1")
+                .sign(keyProvider.signingAlgorithm());
+        assertThat(lbFormAuthManager.getClaimsFromIdToken(nonExpiringToken)).isEmpty();
+
+        String expiredToken = JWT.create()
+                .withHeader(Map.of("alg", keyProvider.jwtAlgorithmName()))
+                .withIssuer(SessionCookie.SELF_ISSUER_ID)
+                .withSubject("user1")
+                .withExpiresAt(Date.from(Instant.now().minusSeconds(60)))
+                .sign(keyProvider.signingAlgorithm());
+        assertThat(lbFormAuthManager.getClaimsFromIdToken(expiredToken)).isEmpty();
+
+        String wrongIssuerToken = JWT.create()
+                .withHeader(Map.of("alg", keyProvider.jwtAlgorithmName()))
+                .withIssuer("other-issuer")
+                .withSubject("user1")
+                .withExpiresAt(Date.from(Instant.now().plusSeconds(3600)))
+                .sign(keyProvider.signingAlgorithm());
+        assertThat(lbFormAuthManager.getClaimsFromIdToken(wrongIssuerToken)).isEmpty();
+    }
+
+    @Test
+    void testFormAuthRespectsConfiguredTokenExpiration()
+    {
+        SelfSignKeyPairConfiguration keyPair = new SelfSignKeyPairConfiguration(
+                "src/test/resources/auth/test_private_key.pem",
+                "src/test/resources/auth/test_public_key.pem");
+        FormAuthConfiguration formAuthConfig = new FormAuthConfiguration();
+        formAuthConfig.setSelfSignKeyPair(keyPair);
+        formAuthConfig.setTokenExpiration(Duration.valueOf("1h"));
+
+        Instant pastIssuedAt = Instant.now().minusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Clock pastClock = Clock.fixed(pastIssuedAt, ZoneOffset.UTC);
+        Map<String, UserConfiguration> presetUsers = ImmutableMap.of(
+                "user1", new UserConfiguration("priv1", "pass1"));
+
+        LbFormAuthManager pastIssuer = new LbFormAuthManager(formAuthConfig, presetUsers, new HashMap<>(), pastClock);
+        Result<?> result = pastIssuer.processRESTLogin(new RestLoginRequest("user1", "pass1"));
+        assertThat(Result.isSuccess(result)).isTrue();
+        String token = (String) ((Map<?, ?>) result.getData()).get("token");
+        DecodedJWT decoded = JWT.decode(token);
+        assertThat(decoded.getIssuedAtAsInstant()).isEqualTo(pastIssuedAt);
+        assertThat(decoded.getExpiresAtAsInstant()).isEqualTo(pastIssuedAt.plusSeconds(3600));
+        // Token minted 2h ago with 1h TTL is now expired and must be rejected.
+        assertThat(pastIssuer.getClaimsFromIdToken(token)).isEmpty();
+
+        assertThatThrownBy(() -> formAuthConfig.setTokenExpiration(Duration.valueOf("0s")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testPresetUsersPasswordEdgeCases()
+    {
+        Map<String, UserConfiguration> presetUsers = ImmutableMap.of(
+                "user1", new UserConfiguration("priv1", "pass1"),
+                "nullpass", new UserConfiguration("priv1", null));
+        LbFormAuthManager authentication = new LbFormAuthManager(null, presetUsers, new HashMap<>());
+
+        assertThat(authentication.authenticate(new BasicCredentials("user1", "pass1"))).isTrue();
+        assertThat(authentication.authenticate(new BasicCredentials("user1", "pass2"))).isFalse();
+        assertThat(authentication.authenticate(new BasicCredentials("user1", "pass1-longer"))).isFalse();
+        assertThat(authentication.authenticate(new BasicCredentials("user1", ""))).isFalse();
+        assertThat(authentication.authenticate(new BasicCredentials("nullpass", "pass1"))).isFalse();
+        assertThat(authentication.authenticate(new BasicCredentials("missing", "pass1"))).isFalse();
     }
 }
