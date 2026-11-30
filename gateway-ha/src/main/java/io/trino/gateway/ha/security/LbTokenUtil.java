@@ -35,6 +35,11 @@ public final class LbTokenUtil
 
     public static boolean validateToken(String idToken, PublicKey publicKey, String issuer, Optional<List<String>> audiences)
     {
+        return validateToken(idToken, publicKey, issuer, audiences, false);
+    }
+
+    public static boolean validateToken(String idToken, PublicKey publicKey, String issuer, Optional<List<String>> audiences, boolean requireExpiration)
+    {
         try {
             if (log.isDebugEnabled()) {
                 DecodedJWT jwt = JWT.decode(idToken);
@@ -46,6 +51,9 @@ public final class LbTokenUtil
             Verification verification = JWT.require(algorithm);
             if (issuer != null && !issuer.isBlank()) {
                 verification.withIssuer(issuer);
+            }
+            if (requireExpiration) {
+                verification.withClaimPresence("exp");
             }
 
             audiences.ifPresent(auds -> verification.withAnyOfAudience(auds.toArray(new String[0])));

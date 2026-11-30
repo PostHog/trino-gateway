@@ -46,6 +46,7 @@ import io.trino.gateway.ha.transaction.TransactionStore.QueryBinding;
 import io.trino.gateway.ha.transaction.TransactionStore.ResponseObservation;
 import io.trino.gateway.ha.transaction.TransactionStore.StoreException;
 import io.trino.gateway.proxyserver.ProxyResponseHandler.ProxyResponse;
+import jakarta.annotation.Nullable;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
@@ -311,7 +312,7 @@ public class TransactionAwarenessService
                 if (submission) {
                     String owner = identity.owner(request);
                     if (transaction.isPresent()) {
-                        admission = store.admitTransaction(transaction.orElseThrow(), owner);
+                        admission = store.admitTransaction(transaction.orElseThrow(), owner, tenantGate(request));
                     }
                     else {
                         PoolStore.PoolRouting pooled = pools.routing(group);
@@ -491,16 +492,22 @@ public class TransactionAwarenessService
      * {@code maxPreDispatchCandidates} and by the original request deadline. After dispatch nothing is
      * reselected, retried or replayed.
      */
-    private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request, PoolStore.PoolRouting pooled)
+    @Nullable
+    private TransactionStore.TenantGate tenantGate(HttpServletRequest request)
     {
-        // Deny-only restriction, evaluated inside the admission transaction: it never grants access,
-        // and it is not consulted for continuations, so already dispatched work stays pinned.
-        TransactionStore.TenantGate gate = poolConfig.hasVerifiedTenantIdentity()
+        return poolConfig.isEnabled() && poolConfig.hasVerifiedTenantIdentity()
                 ? new TransactionStore.TenantGate(TenantPrincipals.authenticatedPrincipal(
                 request,
                 poolConfig.getHostQualificationDomains(),
                 Set.copyOf(poolConfig.getExcludedHostLabels())).orElse(null))
                 : null;
+    }
+
+    private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request, PoolStore.PoolRouting pooled)
+    {
+        // Deny-only restriction, evaluated inside the admission transaction: it never grants access,
+        // and it is not consulted for query result continuations, so already dispatched work stays pinned.
+        TransactionStore.TenantGate gate = tenantGate(request);
         // A canary request names a host one label under a canary domain, and then runs only on the
         // pool's canary build, leads included. It fails instead of falling back to another build: it
         // must know its query ran on the canary. Every other request skips leads, which serve only
@@ -527,10 +534,8 @@ public class TransactionAwarenessService
             }
             catch (StoreException rejection) {
                 if (rejection.code() == TransactionStore.ErrorCode.TENANT_NOT_ADMITTED) {
-                    throw classifiedRoutingError(
-                            403,
-                            "TENANT_NOT_ADMITTED",
-                            "This tenant is not admitted to the pool yet; the request was not dispatched");
+                    log.debug("Rejected statement for unadmitted tenant in pool %s", group);
+                    throw tenantNotAdmittedError();
                 }
                 if (!List.of(TransactionStore.ErrorCode.NOT_ACTIVE, TransactionStore.ErrorCode.NOT_FOUND, TransactionStore.ErrorCode.CONFLICT).contains(rejection.code())) {
                     throw rejection;
@@ -1089,9 +1094,13 @@ public class TransactionAwarenessService
             throw e;
         }
         catch (StoreException e) {
+            if (e.code() == TransactionStore.ErrorCode.TENANT_NOT_ADMITTED) {
+                log.debug("Rejected statement for unadmitted tenant");
+                throw tenantNotAdmittedError();
+            }
             int status = switch (e.code()) {
                 case NOT_FOUND -> 404;
-                case OWNER_MISMATCH, TENANT_NOT_ADMITTED -> 403;
+                case OWNER_MISMATCH -> 403;
                 case NOT_ACTIVE -> 503;
                 default -> 409;
             };
@@ -1100,6 +1109,17 @@ public class TransactionAwarenessService
         catch (RuntimeException e) {
             throw classifiedRoutingError(503, "ROUTING_STATE_UNAVAILABLE", "Transaction routing state is unavailable; the request was not reassigned");
         }
+    }
+
+    // Matches the coordinator's Basic authentication challenge so callers cannot distinguish an
+    // unadmitted or unknown tenant principal from an invalid password before authentication.
+    private static WebApplicationException tenantNotAdmittedError()
+    {
+        return new WebApplicationException(Response.status(401)
+                .type("text/plain")
+                .header("WWW-Authenticate", "Basic realm=\"Trino\"")
+                .entity("Access Denied")
+                .build());
     }
 
     private static WebApplicationException classifiedRoutingError(int status, String code, String message)

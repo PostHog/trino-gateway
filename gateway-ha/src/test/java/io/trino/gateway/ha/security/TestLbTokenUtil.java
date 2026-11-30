@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 
+import java.time.Instant;
+import java.util.Date;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
@@ -96,5 +98,27 @@ final class TestLbTokenUtil
         assertThat(LbTokenUtil.validateToken(ecToken, ecKeyProvider.publicKey(), ecJwt.getIssuer(), Optional.empty())).isTrue();
         assertThat(LbTokenUtil.validateToken(ecToken, ecKeyProvider.publicKey(), ecJwt.getIssuer(), Optional.of(ImmutableList.of("test.com")))).isTrue();
         assertThat(LbTokenUtil.validateToken(ecToken, ecKeyProvider.publicKey(), ecJwt.getIssuer(), Optional.of(ImmutableList.of("no_match.com")))).isFalse();
+    }
+
+    @Test
+    void testRequireExpirationRejectsMissingOrExpiredExpClaim()
+    {
+        assertThat(LbTokenUtil.validateToken(idToken, lbKeyProvider.publicKey(), jwt.getIssuer(), Optional.empty(), true)).isFalse();
+
+        String expiredToken = JWT.create()
+                .withHeader(ImmutableMap.of("alg", lbKeyProvider.jwtAlgorithmName()))
+                .withIssuer(SessionCookie.SELF_ISSUER_ID)
+                .withSubject("test")
+                .withExpiresAt(Date.from(Instant.now().minusSeconds(60)))
+                .sign(lbKeyProvider.signingAlgorithm());
+        assertThat(LbTokenUtil.validateToken(expiredToken, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)).isFalse();
+
+        String validExpiringToken = JWT.create()
+                .withHeader(ImmutableMap.of("alg", lbKeyProvider.jwtAlgorithmName()))
+                .withIssuer(SessionCookie.SELF_ISSUER_ID)
+                .withSubject("test")
+                .withExpiresAt(Date.from(Instant.now().plusSeconds(3600)))
+                .sign(lbKeyProvider.signingAlgorithm());
+        assertThat(LbTokenUtil.validateToken(validExpiringToken, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)).isTrue();
     }
 }

@@ -16,6 +16,7 @@ package io.trino.gateway.ha.resource;
 import com.google.inject.Inject;
 import io.trino.gateway.ha.router.BackendStateManager;
 import io.trino.gateway.ha.router.GatewayBackendManager;
+import jakarta.annotation.security.RolesAllowed;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
@@ -27,6 +28,7 @@ import static java.util.Objects.requireNonNull;
 
 @Path("/api/public")
 @Produces(MediaType.APPLICATION_JSON)
+@RolesAllowed({"ADMIN", "USER", "API"})
 public class PublicResource
 {
     private final GatewayBackendManager gatewayBackendManager;

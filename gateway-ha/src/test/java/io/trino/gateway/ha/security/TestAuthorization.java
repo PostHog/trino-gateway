@@ -89,6 +89,39 @@ final class TestAuthorization
         assertThat(userRoleList).containsAll(ImmutableList.of("USER", "API"));
     }
 
+    @Test
+    void testPublicBackendsRequireAuthentication()
+            throws IOException
+    {
+        for (String path : List.of("/api/public/backends", "/api/public/backends/any", "/api/public/backends/any/state")) {
+            try (Response unauthenticated = makeGetRequest(path, Optional.empty())) {
+                assertThat(unauthenticated.code()).isBetween(400, 499);
+            }
+            try (Response badCredentials = makeGetRequest(path, Optional.of("unknown:unknown"))) {
+                assertThat(badCredentials.code()).isBetween(400, 499);
+            }
+        }
+        try (Response authenticated = makeGetRequest("/api/public/backends", Optional.of("admin1:admin1_password"))) {
+            assertThat(authenticated.code()).isEqualTo(200);
+        }
+        try (Response apiUser = makeGetRequest("/api/public/backends", Optional.of("user1:password_user1"))) {
+            assertThat(apiUser.code()).isEqualTo(200);
+        }
+    }
+
+    private Response makeGetRequest(String path, Optional<String> credentials)
+            throws IOException
+    {
+        Request.Builder builder = new Request.Builder()
+                .url("http://localhost:" + routerPort + path)
+                .get();
+        if (credentials.isPresent()) {
+            String encodedCredentials = "Basic " + Base64.getEncoder().encodeToString(credentials.orElseThrow().getBytes(StandardCharsets.ISO_8859_1));
+            builder.addHeader("Authorization", encodedCredentials);
+        }
+        return httpClient.newCall(builder.build()).execute();
+    }
+
     private List<String> getRoles(String credentials)
             throws IOException
     {

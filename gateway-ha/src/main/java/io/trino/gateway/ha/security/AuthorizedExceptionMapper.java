@@ -33,7 +33,10 @@ public class AuthorizedExceptionMapper
     public Response toResponse(ForbiddenException exception)
     {
         if (exception.getMessage().equals(LocalizationMessages.USER_NOT_AUTHORIZED())) {
-            if (uriInfo != null && (uriInfo.getPath().equals("gateway/transactions") || uriInfo.getPath().startsWith("gateway/transactions/"))) {
+            if (uriInfo != null && (uriInfo.getPath().equals("gateway/transactions")
+                    || uriInfo.getPath().startsWith("gateway/transactions/")
+                    || uriInfo.getPath().equals("api/public")
+                    || uriInfo.getPath().startsWith("api/public/"))) {
                 return Response.status(Response.Status.FORBIDDEN).entity(Result.fail(Response.Status.FORBIDDEN)).build();
             }
             return Response.ok(Result.fail(Response.Status.UNAUTHORIZED)).build();

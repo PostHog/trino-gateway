@@ -309,6 +309,14 @@ class TestPooledTransportHttp
         database.useHandle(handle -> handle.execute(
                 "TRUNCATE transaction_admission, transaction_query_capability, transaction_query, transaction_binding, query_history CASCADE"));
         database.useHandle(handle -> handle.createUpdate("UPDATE transaction_backend SET state = 'ACTIVE' WHERE instance_id = 'i-1'").execute());
+        database.useHandle(handle -> handle.createUpdate(
+                        """
+                        INSERT INTO pool_tenant_admission (pool_id, tenant, state, admitted_revision, publication_id)
+                        VALUES (:pool, :tenant, 'ADMITTED', 'r-1', 'pub-1')
+                        ON CONFLICT (pool_id, tenant) DO UPDATE SET state = 'ADMITTED',
+                          admitted_revision = 'r-1', publication_id = 'pub-1'
+                        """)
+                .bind("pool", POOL).bind("tenant", TENANT).execute());
     }
 
     @ParameterizedTest
@@ -441,11 +449,14 @@ class TestPooledTransportHttp
             throws Exception
     {
         // The real routed host names an unadmitted tenant. A second identity header naming the admitted
-        // tenant cannot rewrite the decision, because every candidate tenant must be admitted.
+        // tenant cannot rewrite the decision, and the refusal matches the coordinator's 401 challenge
+        // so callers cannot enumerate tenants before authentication.
         Reply response = statement("alice", "correct-password", "warehouse-unpublished." + DOMAIN, Map.of(
                 "X-Trino-User", "warehouse-one.alice"));
-        assertThat(response.status()).isEqualTo(403);
-        assertThat(response.header("X-Trino-Gateway-Error")).isEqualTo("TENANT_NOT_ADMITTED");
+        assertThat(response.status()).isEqualTo(401);
+        assertThat(response.header("WWW-Authenticate")).isEqualTo("Basic realm=\"Trino\"");
+        assertThat(response.header("X-Trino-Gateway-Error")).isNull();
+        assertThat(response.body()).isEqualTo("Access Denied");
         assertThat(exchanges.stream().anyMatch(exchange -> exchange.path().startsWith("/v1/statement"))).isFalse();
         assertThat(openAdmissions()).isZero();
     }
@@ -514,6 +525,70 @@ class TestPooledTransportHttp
                 Map.of("X-Trino-Transaction-Id", TRANSACTION));
         assertThat(inTransaction.status()).isEqualTo(200);
         assertThat(lastStatementExchange().path()).isEqualTo("/v1/statement");
+    }
+
+    @Test
+    void unadmittedWarehouseAndUnknownUserMatchCoordinatorWrongPasswordResponse()
+            throws Exception
+    {
+        Reply wrongPassword = statement("alice", "wrong-password", WAREHOUSE_HOST, Map.of());
+        assertThat(wrongPassword.status()).isEqualTo(401);
+        assertThat(wrongPassword.header("WWW-Authenticate")).isEqualTo("Basic realm=\"Trino\"");
+        assertThat(wrongPassword.header("X-Trino-Gateway-Error")).isNull();
+        exchanges.clear();
+
+        Reply unadmittedWarehouse = statement("alice", "wrong-password", "warehouse-unpublished." + DOMAIN, Map.of());
+        Reply unknownUser = statement("carol", "wrong-password", WAREHOUSE_HOST, Map.of());
+
+        for (Reply reply : List.of(unadmittedWarehouse, unknownUser)) {
+            assertThat(reply.status()).isEqualTo(wrongPassword.status());
+            assertThat(reply.header("WWW-Authenticate")).isEqualTo(wrongPassword.header("WWW-Authenticate"));
+            assertThat(reply.header("X-Trino-Gateway-Error")).isNull();
+            assertThat(reply.body()).isEqualTo(wrongPassword.body());
+        }
+        assertThat(exchanges.stream().anyMatch(exchange -> exchange.path().startsWith("/v1/statement"))).isFalse();
+        assertThat(openAdmissions()).isZero();
+    }
+
+    @Test
+    void revokedTenantCannotSubmitStatementsInAnAlreadyOpenTransaction()
+            throws Exception
+    {
+        Reply first = statement("alice", "correct-password", WAREHOUSE_HOST, Map.of());
+        assertThat(first.status()).isEqualTo(200);
+
+        // While admitted, a statement inside the open transaction succeeds.
+        Reply whileAdmitted = send(
+                "POST",
+                "/v1/statement",
+                "SELECT 2",
+                WAREHOUSE_HOST,
+                basic("alice", "correct-password"),
+                Map.of("X-Trino-Transaction-Id", TRANSACTION));
+        assertThat(whileAdmitted.status()).isEqualTo(200);
+
+        // Revoke the tenant's pool admission.
+        admin(BASE + "/tenants/" + TENANT, "DELETE",
+                """
+                {"operationId":"op-revoke-open-tx","stepId":"revoke","controllerEpoch":1,
+                 "ownerIdentity":"controller-a","reason":"revoked during open transaction"}
+                """);
+        exchanges.clear();
+
+        // Subsequent statements inside the already-open transaction must be refused without dispatch.
+        Reply afterRevoke = send(
+                "POST",
+                "/v1/statement",
+                "SELECT 3",
+                WAREHOUSE_HOST,
+                basic("alice", "correct-password"),
+                Map.of("X-Trino-Transaction-Id", TRANSACTION));
+        assertThat(afterRevoke.status()).isEqualTo(401);
+        assertThat(afterRevoke.header("WWW-Authenticate")).isEqualTo("Basic realm=\"Trino\"");
+        assertThat(afterRevoke.header("X-Trino-Gateway-Error")).isNull();
+        assertThat(afterRevoke.body()).isEqualTo("Access Denied");
+        assertThat(exchanges.stream().anyMatch(exchange -> exchange.path().startsWith("/v1/statement"))).isFalse();
+        assertThat(openAdmissions()).isZero();
     }
 
     // ------------------------------------------------------------------------------------------------
