@@ -58,12 +58,12 @@ public final class LbTokenUtil
 
             audiences.ifPresent(auds -> verification.withAnyOfAudience(auds.toArray(new String[0])));
 
-            verification.build().verify(idToken);
+            DecodedJWT verified = verification.build().verify(idToken);
+            return !requireExpiration || verified.getExpiresAtAsInstant() != null;
         }
         catch (Exception exc) {
             log.error(exc, "Could not validate token.");
             return false;
         }
-        return true;
     }
 }

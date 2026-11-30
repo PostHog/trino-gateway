@@ -152,12 +152,10 @@ class TestPooledTransportHttp
             // and never decides authentication on its behalf.
             String authorization = exchange.getRequestHeaders().getFirst("Authorization");
             if (authorization == null || !authorization.equals(basic("alice", "correct-password"))) {
-                // A real coordinator challenges, and an HTTP client requires the challenge header on a
-                // 401, so the double has to send it too.
                 respond(exchange,
                         HttpURLConnection.HTTP_UNAUTHORIZED,
-                        "Access Denied",
-                        Map.of("WWW-Authenticate", "Basic realm=\"Trino\""));
+                        "Access Denied: Invalid credentials",
+                        Map.of("WWW-Authenticate", "Basic realm=\"Trino\"", "Content-Type", "text/plain; charset=utf-8"));
                 return;
             }
             if (exchange.getRequestURI().getPath().equals("/v1/statement")) {
@@ -183,6 +181,7 @@ class TestPooledTransportHttp
         coordinator.start();
 
         HaGatewayConfiguration configuration = new HaGatewayConfiguration();
+        configuration.setIncludeClusterHostInResponse(true);
         DataStoreConfiguration dataStore = new DataStoreConfiguration();
         dataStore.setJdbcUrl(schemaUrl);
         dataStore.setUser(username);
@@ -543,9 +542,13 @@ class TestPooledTransportHttp
         for (Reply reply : List.of(unadmittedWarehouse, unknownUser)) {
             assertThat(reply.status()).isEqualTo(wrongPassword.status());
             assertThat(reply.header("WWW-Authenticate")).isEqualTo(wrongPassword.header("WWW-Authenticate"));
+            assertThat(reply.header("Content-Type")).isEqualTo(wrongPassword.header("Content-Type"));
+            assertThat(reply.header("Set-Cookie")).isNull();
             assertThat(reply.header("X-Trino-Gateway-Error")).isNull();
             assertThat(reply.body()).isEqualTo(wrongPassword.body());
         }
+        assertThat(wrongPassword.header("Set-Cookie")).isNull();
+        assertThat(wrongPassword.body()).isEqualTo("Access Denied");
         assertThat(exchanges.stream().anyMatch(exchange -> exchange.path().startsWith("/v1/statement"))).isFalse();
         assertThat(openAdmissions()).isZero();
     }
@@ -634,7 +637,7 @@ class TestPooledTransportHttp
     {
         byte[] encoded = body.getBytes(UTF_8);
         headers.forEach((name, value) -> exchange.getResponseHeaders().add(name, value));
-        exchange.getResponseHeaders().add("Content-Type", status == HttpURLConnection.HTTP_OK ? "application/json" : "text/plain");
+        exchange.getResponseHeaders().putIfAbsent("Content-Type", List.of(status == HttpURLConnection.HTTP_OK ? "application/json" : "text/plain"));
         exchange.sendResponseHeaders(status, encoded.length);
         exchange.getResponseBody().write(encoded);
         exchange.close();
