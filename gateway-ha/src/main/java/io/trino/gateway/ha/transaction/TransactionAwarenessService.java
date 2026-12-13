@@ -30,6 +30,7 @@ import io.trino.gateway.ha.clustermonitor.ForMonitor;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.PoolLifecycleConfiguration;
+import io.trino.gateway.ha.config.PooledRoutingSelectionStrategy;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 import io.trino.gateway.ha.config.TransactionAwarenessConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
@@ -117,6 +118,7 @@ public class TransactionAwarenessService
     private final PoolStore pools;
     private final PoolLifecycleConfiguration poolConfig;
     private final boolean loadAwarePooledRouting;
+    private final PooledRoutingSelectionStrategy loadAwarePooledRoutingSelectionStrategy;
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
     private volatile Random random;
     private final ScheduledExecutorService maintenance;
@@ -145,6 +147,7 @@ public class TransactionAwarenessService
         pools = new PoolStore(jdbi);
         poolConfig = config.getPool();
         loadAwarePooledRouting = configuration.getRouting().isLoadAwarePooledRoutingEnabled();
+        loadAwarePooledRoutingSelectionStrategy = configuration.getRouting().getLoadAwarePooledRoutingSelectionStrategy();
         identity = config.isEnabled() ? new TransactionIdentity(config.getIdentityKey()) : null;
         this.backendManager = backendManager;
         this.httpClient = httpClient;
@@ -459,6 +462,42 @@ public class TransactionAwarenessService
             health.put(candidate, cachedHealth(candidate.backendName()) ? 0 : 1);
             load.put(candidate, cachedLoad(candidate.backendName()));
         }
+        int bestHealth = eligible.stream().mapToInt(health::get).min().orElse(0);
+        eligible.sort(Comparator.<PoolStore.Candidate>comparingInt(health::get).thenComparingDouble(load::get));
+        List<PoolStore.Candidate> tier = eligible.stream()
+                .filter(candidate -> health.get(candidate) == bestHealth)
+                .toList();
+        if (tier.size() > 1) {
+            PoolStore.Candidate first = selectPrimaryCandidate(tier, load);
+            eligible.remove(first);
+            eligible.addFirst(first);
+        }
+        return eligible;
+    }
+
+    private PoolStore.Candidate selectPrimaryCandidate(List<PoolStore.Candidate> sortedTier, Map<PoolStore.Candidate, Double> load)
+    {
+        if (loadAwarePooledRoutingSelectionStrategy == PooledRoutingSelectionStrategy.TOP_TWO_WEIGHTED) {
+            // sortedTier is stably sorted by load ascending after a random shuffle, so equal-load
+            // ties are already uniformly ordered. When all loads are unknown or multiple members
+            // tie for the minimum load, sortedTier.get(0) is already a uniform random pick among
+            // the least-loaded members. Otherwise, split traffic between the two lowest-load
+            // members with weights 1 / (load + 1) so bursts spread without touching hotter cells.
+            PoolStore.Candidate first = sortedTier.get(0);
+            double firstLoad = load.get(first);
+            if (!Double.isFinite(firstLoad)) {
+                return first;
+            }
+            PoolStore.Candidate second = sortedTier.get(1);
+            double secondLoad = load.get(second);
+            if (secondLoad == firstLoad || !Double.isFinite(secondLoad)) {
+                return first;
+            }
+            double l0 = Math.max(0.0, firstLoad);
+            double l1 = Math.max(0.0, secondLoad);
+            double firstProbability = (l1 + 1.0) / (l0 + l1 + 2.0);
+            return random().nextDouble() < firstProbability ? first : second;
+        }
         // Power of two choices: the first candidate is the lower-load one of two random draws from the best
         // health tier. Load data can be older than one refresh, and all gateway replicas see the same data.
         // Strict lowest-load order would send all new work to the same member until the next refresh. The
@@ -466,21 +505,10 @@ public class TransactionAwarenessService
         // load is the highest load: it loses each comparison, and wins only when both draws select members
         // with unknown load. Excluding such members would herd onto the members that report. The fallback
         // candidates follow in health and load order.
-        int bestHealth = eligible.stream().mapToInt(health::get).min().orElse(0);
-        List<PoolStore.Candidate> tier = eligible.stream()
-                .filter(candidate -> health.get(candidate) == bestHealth)
-                .toList();
-        List<PoolStore.Candidate> pool = tier;
-        eligible.sort(Comparator.<PoolStore.Candidate>comparingInt(health::get).thenComparingDouble(load::get));
-        if (pool.size() > 1) {
-            Random generator = random();
-            PoolStore.Candidate firstDraw = pool.get(generator.nextInt(pool.size()));
-            PoolStore.Candidate secondDraw = pool.get(generator.nextInt(pool.size()));
-            PoolStore.Candidate first = load.get(secondDraw) < load.get(firstDraw) ? secondDraw : firstDraw;
-            eligible.remove(first);
-            eligible.addFirst(first);
-        }
-        return eligible;
+        Random generator = random();
+        PoolStore.Candidate firstDraw = sortedTier.get(generator.nextInt(sortedTier.size()));
+        PoolStore.Candidate secondDraw = sortedTier.get(generator.nextInt(sortedTier.size()));
+        return load.get(secondDraw) < load.get(firstDraw) ? secondDraw : firstDraw;
     }
 
     /**

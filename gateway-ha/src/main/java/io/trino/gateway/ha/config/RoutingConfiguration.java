@@ -17,6 +17,7 @@ import io.airlift.units.Duration;
 
 import java.util.Map;
 
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class RoutingConfiguration
@@ -58,6 +59,9 @@ public class RoutingConfiguration
     // Default false. If true, pooled routing orders eligible members by load (queued queries plus
     // running queries, plus extra weight for memory pressure), after health. See BackendLoad.
     private boolean loadAwarePooledRoutingEnabled;
+
+    // Strategy used to pick the primary candidate when loadAwarePooledRoutingEnabled is true.
+    private PooledRoutingSelectionStrategy loadAwarePooledRoutingSelectionStrategy = PooledRoutingSelectionStrategy.POWER_OF_TWO_CHOICES;
 
     public Duration getAsyncTimeout()
     {
@@ -151,5 +155,17 @@ public class RoutingConfiguration
     public void setLoadAwarePooledRoutingEnabled(boolean loadAwarePooledRoutingEnabled)
     {
         this.loadAwarePooledRoutingEnabled = loadAwarePooledRoutingEnabled;
+    }
+
+    public PooledRoutingSelectionStrategy getLoadAwarePooledRoutingSelectionStrategy()
+    {
+        return loadAwarePooledRoutingSelectionStrategy;
+    }
+
+    public void setLoadAwarePooledRoutingSelectionStrategy(PooledRoutingSelectionStrategy loadAwarePooledRoutingSelectionStrategy)
+    {
+        this.loadAwarePooledRoutingSelectionStrategy = requireNonNull(
+                loadAwarePooledRoutingSelectionStrategy,
+                "loadAwarePooledRoutingSelectionStrategy is null");
     }
 }
