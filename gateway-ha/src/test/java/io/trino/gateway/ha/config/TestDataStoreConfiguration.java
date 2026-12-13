@@ -31,6 +31,7 @@ final class TestDataStoreConfiguration
         assertThat(dataStoreConfiguration.getDriver()).isNull();
         assertThat(dataStoreConfiguration.isQueryHistoryEnabled()).isTrue();
         assertThat(dataStoreConfiguration.getQueryHistoryMaxQueryTextLength()).isNull();
+        assertThat(dataStoreConfiguration.getMaximumPoolSize()).isEqualTo(4);
         assertThat(dataStoreConfiguration.getMaxPoolSize()).isNull();
         assertThat(dataStoreConfiguration.getKeepaliveTime()).isNull();
         assertThat(dataStoreConfiguration.getMaxLifetime()).isNull();

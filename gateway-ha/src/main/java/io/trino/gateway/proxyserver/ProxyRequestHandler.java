@@ -356,7 +356,7 @@ public class ProxyRequestHandler
                     context.close();
                 }
             }
-        }, transactionAwareness.completionExecutor());
+        }, transactionAwareness.completionExecutor(context));
         context.manageCompletion();
         Duration clientTimeout = new Duration(Math.min(asyncTimeout.toMillis(), Math.max(1, remaining.toMillis())), java.util.concurrent.TimeUnit.MILLISECONDS);
         bindAsyncResponse(asyncResponse, nonCancellationPropagating(completed), directExecutor())

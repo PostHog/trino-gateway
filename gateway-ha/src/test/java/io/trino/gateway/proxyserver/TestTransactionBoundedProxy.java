@@ -98,6 +98,7 @@ class TestTransactionBoundedProxy
         config.getTransactionAwareness().setIdentityKey("synthetic-identity-key-for-adapter-tests");
         config.getTransactionAwareness().setAdminToken("synthetic-admin-key-for-adapter-tests");
         config.getTransactionAwareness().setMaxInFlightRequests(1);
+        config.getTransactionAwareness().setMaxInFlightContinuations(1);
         config.getTransactionAwareness().setCompletionThreads(1);
         HttpClient monitor = mock(HttpClient.class);
         StringResponse info = mock(StringResponse.class);

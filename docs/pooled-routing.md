@@ -68,6 +68,9 @@ transactionAwareness:
   enabled: true
   identityKey: ${ENV:GATEWAY_TRANSACTION_IDENTITY_KEY}
   adminToken: ${ENV:GATEWAY_TRANSACTION_ADMIN_TOKEN}
+  maxInFlightRequests: 16          # concurrent POST /v1/statement submissions
+  maxInFlightContinuations: 64     # optional; defaults to maxInFlightRequests * 4 (max 40000)
+  completionThreads: 4             # split across dedicated submission and continuation completion pools
   pool:
     enabled: true
 ```
@@ -77,6 +80,25 @@ request-level fallbacks or emergency bypasses for an active pooled deployment.
 Pooled mode requires PostgreSQL, separate shared identity and administration
 keys, and coordinators exposing the process identity used by the pool protocol.
 Each key must contain at least 32 UTF-8 bytes and the keys must differ.
+
+Submissions (`POST` to configured statement paths) and continuations (`GET`,
+`HEAD`, and `DELETE` result polls, heartbeats, metadata lookups, and
+cancellations) use separate concurrency permit pools (`maxInFlightRequests` and
+`maxInFlightContinuations`) and separate bounded completion executors (split
+from `completionThreads`, with at least one dedicated thread per pool). A burst
+of new submissions sheds cleanly with HTTP 503 (`CAPACITY_EXHAUSTED`) without
+starving in-flight continuations or cancellations, and slow submission
+completions cannot block continuation completions.
+
+Because both submissions and continuations execute short PostgreSQL admission
+and completion transactions through the pooled `GatewayDataSource`, size
+`dataStore.maximumPoolSize` (default `4`, range `2..100`) alongside
+`maxInFlightRequests`, `maxInFlightContinuations`, and `completionThreads` while
+staying within PostgreSQL `max_connections` across all Gateway replicas.
+`GatewayDataSource` reserves one connection for completions/maintenance and
+`maximumPoolSize - 1` connections for admissions, so leaving `maximumPoolSize`
+too small under high continuation concurrency can exhaust admission connections
+and trigger `503 ROUTING_STATE_UNAVAILABLE`.
 
 Keep stock selectors and route-cookie settings disabled for this deployment.
 Register and certify pool members through the pool API; an active registration
@@ -133,34 +155,60 @@ routing:
   loadAwarePooledRoutingEnabled: true
 ```
 
-Gateway calculates the load of each member from its last cluster statistics:
+Gateway calculates the raw load of each member from its last cluster statistics:
 
 ```text
-load = queued + running * (1 + memoryPressure)
+rawLoad = queued + running * (1 + memoryPressure)
 memoryPressure = reservedQueryMemory / maxQueryMemory, clipped to [0, 1]
 ```
 
-Gateway keeps healthy members first. Then it uses "power of two choices": it
-draws two random members of the best health tier, independently, and tries the
-member with the lower load first. Unknown load is the highest load. The fallback members for pre-dispatch
-reselection follow in health and load order.
+Within each health tier (healthy members always precede unhealthy or
+unknown-health members):
 
-Gateway does not always select the member with the lowest load. Load data can be
-older than one refresh, and all Gateway replicas see the same data. With strict
-lowest-load order, all new statements go to one member until the next refresh.
-Two random draws spread new statements, also in a pool of two members. A member
-with more load gets fewer new statements. In a tier of N members, the member with
-the most load is tried first for about 1 in N² new statements.
+- **Same-unit worker normalization:** When every reporting member in the health
+  tier has a positive worker count (from `monitor.loadWorkerCountQuery` when the
+  Prometheus load source is enabled, or from the monitor's worker count
+  otherwise), Gateway compares every reporting member in queries-per-worker
+  units (`effectiveLoad = (rawLoad + localLoad) / workers`) so wider cells
+  proportionally absorb more work. If any reporting member in the tier lacks a
+  worker count, the entire tier falls back to consistent raw load units
+  (`rawLoad + localLoad`) so normalized and raw units are never mixed. A member
+  whose external load source explicitly reports `0` workers is treated as
+  unready (infinite load, sorted last behind reporting and unknown-load cells)
+  rather than idle.
+- **Local in-flight and decaying dispatch accounting:** Each Gateway replica
+  tracks both concurrent in-flight pre-admission selections (before database
+  admission finishes) and an exponentially decaying count of recent local
+  admissions (time constant clamped to 1s–15s from `monitor.taskDelay`), scaled
+  in the same units as the tier's load. This spreads single-replica bursts
+  immediately without waiting for the next monitor refresh.
+- **Confirmed-idle preference and top-2 inverse-load weighting:** Confirmed-idle
+  members (`effectiveLoad == 0`) are always tried first (picking uniformly at
+  random when multiple members are idle), giving a 0% miss rate on idle cells.
+  When all reporting members are busy (`load > 0`), multiple members tied at the
+  minimum effective load are chosen uniformly at random; otherwise Gateway
+  selects between the two least-loaded reporting members with inverse-load
+  weights (`1 / (load + epsilon)`), spreading traffic proportionally across
+  multiple Gateway replicas that share the same cached snapshot instead of
+  herding all replicas onto one cell.
+- **Bounded exploration for unknown-load members:** When reporting members in
+  the best health tier are busy (`load > 0`) and healthy members with missing
+  telemetry exist in the same tier (excluding members reporting `0` workers),
+  Gateway reserves a bounded 10% exploration share for unknown-load healthy
+  members so partial scrape loss cannot permanently sideline a healthy cell.
+  Unknown-load members never displace confirmed-idle members.
+- **Pre-dispatch fallback:** Remaining members follow in ascending health and
+  effective-load order for bounded pre-dispatch reselection.
 
 Load is advisory, as health is:
 
 - Running queries always count at full weight. CPU-bound queries can reserve
   almost no memory, but they still use the coordinator. Memory pressure adds up
   to one more unit per running query.
-- If memory statistics are not known, the memory pressure is `0`, and the load
-  is `queued + running`.
-- A member without statistics sorts after members with statistics. It stays
-  eligible.
+- If memory statistics are not known, the memory pressure is `0`, and the raw
+  load is `queued + running`.
+- A member without statistics sorts after reporting members in the fallback
+  order. It stays eligible.
 - Missing statistics never cause a routing failure.
 
 Statistics refresh at the interval `monitor.taskDelay`.
@@ -198,6 +246,9 @@ monitor:
   loadMaxMemoryQuery: >-
     max by (backend) (label_replace(trino_memory_clustermemorypool_totaldistributedbytes{pool="example",name="general"},
     "backend", "example-$1", "instance_name", "(.+)"))
+  loadWorkerCountQuery: >-
+    max by (backend) (label_replace(trino_metadata_discoverynodemanager_activenodecount{pool="example"},
+    "backend", "example-$1", "instance_name", "(.+)"))
   loadQueryTimeout: 5s
 ```
 
@@ -218,6 +269,14 @@ Change the selectors and labels in the example to match your scrape setup.
   Gateway logs a warning. The memory queries are
   optional. Set both or neither. If a member has no value for one of them, its
   memory pressure is unknown.
+- `loadWorkerCountQuery` is optional. When configured, Gateway queries it in
+  parallel with the other load queries. Worker counts normalize a health tier
+  only when every reporting member in that tier has a positive worker count; if
+  the worker query fails or omits any reporting member, query counts remain
+  valid and the tier compares all reporting members in consistent raw load
+  units. A series value of `0` marks that member unready (infinite load, not
+  preferred as idle and excluded from unknown-load exploration). Monitor worker
+  counts are never mixed in when the Prometheus load source is enabled.
 - A failed request, a timeout, an unexpected response, a value that is not a
   finite number at least `0`, or two series for one member makes the value
   unknown. Gateway does not keep values from an earlier refresh.

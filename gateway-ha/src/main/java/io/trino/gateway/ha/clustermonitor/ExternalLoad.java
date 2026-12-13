@@ -27,7 +27,8 @@ public record ExternalLoad(
         OptionalInt queuedQueryCount,
         OptionalInt runningQueryCount,
         OptionalLong reservedQueryMemoryBytes,
-        OptionalLong maxQueryMemoryBytes)
+        OptionalLong maxQueryMemoryBytes,
+        OptionalInt workerCount)
 {
     public ExternalLoad
     {
@@ -35,10 +36,20 @@ public record ExternalLoad(
         requireNonNull(runningQueryCount, "runningQueryCount is null");
         requireNonNull(reservedQueryMemoryBytes, "reservedQueryMemoryBytes is null");
         requireNonNull(maxQueryMemoryBytes, "maxQueryMemoryBytes is null");
+        requireNonNull(workerCount, "workerCount is null");
+    }
+
+    public ExternalLoad(
+            OptionalInt queuedQueryCount,
+            OptionalInt runningQueryCount,
+            OptionalLong reservedQueryMemoryBytes,
+            OptionalLong maxQueryMemoryBytes)
+    {
+        this(queuedQueryCount, runningQueryCount, reservedQueryMemoryBytes, maxQueryMemoryBytes, OptionalInt.empty());
     }
 
     public static ExternalLoad unknown()
     {
-        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty());
+        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.empty());
     }
 }
