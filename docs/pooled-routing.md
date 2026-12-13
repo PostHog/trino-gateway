@@ -131,6 +131,8 @@ default is `false`. When the flag is off, ordering does not change.
 ```yaml
 routing:
   loadAwarePooledRoutingEnabled: true
+  # Optional: POWER_OF_TWO_CHOICES (default) or TOP_TWO_WEIGHTED
+  loadAwarePooledRoutingSelectionStrategy: TOP_TWO_WEIGHTED
 ```
 
 Gateway calculates the load of each member from its last cluster statistics:
@@ -140,10 +142,23 @@ load = queued + running * (1 + memoryPressure)
 memoryPressure = reservedQueryMemory / maxQueryMemory, clipped to [0, 1]
 ```
 
-Gateway keeps healthy members first. Then it uses "power of two choices": it
-draws two random members of the best health tier, independently, and tries the
-member with the lower load first. Unknown load is the highest load. The fallback members for pre-dispatch
-reselection follow in health and load order.
+Gateway keeps healthy members first, then selects the primary candidate according
+to `routing.loadAwarePooledRoutingSelectionStrategy`:
+
+- `POWER_OF_TWO_CHOICES` (default): draws two random members of the best health
+  tier independently and tries the lower-load member first. Unknown load is the
+  highest load.
+- `TOP_TWO_WEIGHTED`: sorts the best health tier by load ascending (with ties
+  shuffled uniformly) and picks between the two lowest-load members using
+  inverse-load weights `1 / (load + 1)` (or uniformly across all members tied
+  for the minimum load). Members ranked third or hotter never receive primary
+  traffic while cooler members are healthy, and members with unknown load are
+  only chosen when no member reports a known load. This eliminates the hot-cell
+  random-draw tail in small pools (e.g. 5 cells) while still spreading bursts
+  across the two coolest members between stats refreshes.
+
+In both strategies, fallback candidates for pre-dispatch reselection follow in
+health and load order.
 
 Gateway does not always select the member with the lowest load. Load data can be
 older than one refresh, and all Gateway replicas see the same data. With strict

@@ -24,6 +24,7 @@ import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.DataStoreConfiguration;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.MonitorConfiguration;
+import io.trino.gateway.ha.config.PooledRoutingSelectionStrategy;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 import io.trino.gateway.ha.config.RoutingConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
@@ -475,6 +476,105 @@ class TestPooledRouting
     }
 
     @Test
+    void topTwoWeightedAvoidsSaturatedMembersAndSpreadsAcrossTwoCoolest()
+    {
+        enableLoadAwareRouting(PooledRoutingSelectionStrategy.TOP_TWO_WEIGHTED);
+        configureDesiredInstances(5);
+        for (int member = 1; member <= 5; member++) {
+            member("i-" + member, true);
+        }
+        probeSucceeds();
+        // Two quiet cells (loads 13, 19) and three hot cells (loads 58, 88, 116).
+        stats("i-1", 13, 0, 0, 100);
+        stats("i-2", 19, 0, 0, 100);
+        stats("i-3", 58, 0, 0, 100);
+        stats("i-4", 88, 0, 0, 100);
+        stats("i-5", 116, 0, 0, 100);
+        service.setRandom(new Random(17));
+        Map<String, Integer> selected = new HashMap<>();
+        for (int attempt = 0; attempt < 300; attempt++) {
+            selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        assertThat(selected.getOrDefault("http://i-1.example.test", 0))
+                .isGreaterThan(selected.getOrDefault("http://i-2.example.test", 0));
+        assertThat(selected.getOrDefault("http://i-2.example.test", 0)).isGreaterThan(80);
+        assertThat(selected.getOrDefault("http://i-3.example.test", 0)).isZero();
+        assertThat(selected.getOrDefault("http://i-4.example.test", 0)).isZero();
+        assertThat(selected.getOrDefault("http://i-5.example.test", 0)).isZero();
+    }
+
+    @Test
+    void topTwoWeightedStronglyFavorsSoleIdleMemberOverSaturatedPeers()
+    {
+        enableLoadAwareRouting(PooledRoutingSelectionStrategy.TOP_TWO_WEIGHTED);
+        configureDesiredInstances(5);
+        for (int member = 1; member <= 5; member++) {
+            member("i-" + member, true);
+        }
+        probeSucceeds();
+        stats("i-1", 2, 0, 0, 100);
+        stats("i-2", 80, 0, 0, 100);
+        stats("i-3", 90, 0, 0, 100);
+        stats("i-4", 100, 0, 0, 100);
+        stats("i-5", 115, 0, 0, 100);
+        service.setRandom(new Random(23));
+        Map<String, Integer> selected = new HashMap<>();
+        for (int attempt = 0; attempt < 300; attempt++) {
+            selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        // Expected i-1 share is 81 / 84 (~96.4%), while i-3..i-5 receive zero traffic.
+        assertThat(selected.getOrDefault("http://i-1.example.test", 0)).isGreaterThan(270);
+        assertThat(selected.getOrDefault("http://i-3.example.test", 0)).isZero();
+        assertThat(selected.getOrDefault("http://i-4.example.test", 0)).isZero();
+        assertThat(selected.getOrDefault("http://i-5.example.test", 0)).isZero();
+    }
+
+    @Test
+    void topTwoWeightedSpreadsUniformlyAcrossTiedMinimumLoads()
+    {
+        enableLoadAwareRouting(PooledRoutingSelectionStrategy.TOP_TWO_WEIGHTED);
+        configureDesiredInstances(5);
+        for (int member = 1; member <= 5; member++) {
+            member("i-" + member, true);
+        }
+        probeSucceeds();
+        stats("i-1", 0, 0, 0, 100);
+        stats("i-2", 0, 0, 0, 100);
+        stats("i-3", 0, 0, 0, 100);
+        stats("i-4", 20, 0, 0, 100);
+        stats("i-5", 50, 0, 0, 100);
+        service.setRandom(new Random(31));
+        Map<String, Integer> selected = new HashMap<>();
+        for (int attempt = 0; attempt < 120; attempt++) {
+            selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        assertThat(selected.keySet()).containsExactlyInAnyOrder(
+                "http://i-1.example.test",
+                "http://i-2.example.test",
+                "http://i-3.example.test");
+    }
+
+    @Test
+    void topTwoWeightedPrefersKnownLoadOverUnknownAndSpreadsWhenAllUnknown()
+    {
+        enableLoadAwareRouting(PooledRoutingSelectionStrategy.TOP_TWO_WEIGHTED);
+        member("i-1", true);
+        member("i-2", true);
+        probeSucceeds();
+        stats("i-2", 50, 50, 100, 100);
+        service.setRandom(new Random(41));
+        for (int attempt = 0; attempt < 40; attempt++) {
+            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
+        }
+        when(routingManager.getClusterStats(anyString())).thenReturn(Optional.empty());
+        Set<String> selected = new HashSet<>();
+        for (int attempt = 0; attempt < 30; attempt++) {
+            selected.add(resolve().routingDestination().clusterHost());
+        }
+        assertThat(selected).containsExactlyInAnyOrder("http://i-1.example.test", "http://i-2.example.test");
+    }
+
+    @Test
     void reselectionIsBoundedAndOnlyHappensBeforeDispatch()
     {
         member("i-1", true);
@@ -884,10 +984,25 @@ class TestPooledRouting
 
     private void enableLoadAwareRouting()
     {
+        enableLoadAwareRouting(PooledRoutingSelectionStrategy.POWER_OF_TWO_CHOICES);
+    }
+
+    private void enableLoadAwareRouting(PooledRoutingSelectionStrategy strategy)
+    {
         service.shutdown();
         configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
+        configuration.getRouting().setLoadAwarePooledRoutingSelectionStrategy(strategy);
         service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, new TransactionLifecycleStats());
         service.setRoutingManager(routingManager);
+    }
+
+    private void configureDesiredInstances(int desiredInstances)
+    {
+        pools.configurePool(
+                POOL,
+                guard("op-configure-" + desiredInstances, "configure"),
+                new PoolStore.PoolSpec("POOLED", 1, desiredInstances, 1, 1, "r-1", false),
+                false);
     }
 
     private void stats(String instanceId, int queued, int running, long reservedBytes, long maxBytes)
