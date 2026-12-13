@@ -39,10 +39,13 @@ final class TransactionRequestCapacity
 
     private final int submissionLimit;
     private final int continuationLimit;
+    private final int submissionCompletionThreads;
+    private final int continuationCompletionThreads;
     private final long requestNanos;
     private final Semaphore submissionPermits;
     private final Semaphore continuationPermits;
-    private final ThreadPoolExecutor completions;
+    private final ThreadPoolExecutor submissionCompletions;
+    private final ThreadPoolExecutor continuationCompletions;
     private final AtomicBoolean stopping = new AtomicBoolean();
 
     TransactionRequestCapacity(TransactionAwarenessConfiguration config)
@@ -57,13 +60,41 @@ final class TransactionRequestCapacity
         requestNanos = MILLISECONDS.toNanos(Math.max(1, Math.min(config.getRequestTimeoutMillis(), routingTimeout.toMillis())));
         submissionPermits = new Semaphore(submissionLimit);
         continuationPermits = new Semaphore(continuationLimit);
-        completions = new ThreadPoolExecutor(
-                config.getCompletionThreads(),
-                config.getCompletionThreads(),
+        int totalThreads = Math.max(1, config.getCompletionThreads());
+        int subThreads;
+        int contThreads;
+        if (totalThreads == 1) {
+            // Keep both completion pools isolated even at completionThreads=1 so slow submission
+            // completions can never starve continuation completions.
+            subThreads = 1;
+            contThreads = 1;
+        }
+        else {
+            long totalCapacity = (long) submissionLimit + continuationLimit;
+            int desiredSubmission = (int) Math.round((double) totalThreads * submissionLimit / totalCapacity);
+            subThreads = Math.max(1, Math.min(submissionLimit, Math.min(totalThreads - 1, desiredSubmission)));
+            contThreads = Math.max(1, Math.min(continuationLimit, totalThreads - subThreads));
+            int allocated = subThreads + contThreads;
+            if (allocated < totalThreads && subThreads < submissionLimit) {
+                subThreads += Math.min(submissionLimit - subThreads, totalThreads - allocated);
+            }
+        }
+        submissionCompletionThreads = subThreads;
+        continuationCompletionThreads = contThreads;
+        submissionCompletions = new ThreadPoolExecutor(
+                submissionCompletionThreads,
+                submissionCompletionThreads,
                 0,
                 MILLISECONDS,
-                new ArrayBlockingQueue<>(Math.addExact(submissionLimit, continuationLimit)),
-                daemonThreadsNamed("transaction-completion-%s"));
+                new ArrayBlockingQueue<>(submissionLimit),
+                daemonThreadsNamed("transaction-submission-completion-%s"));
+        continuationCompletions = new ThreadPoolExecutor(
+                continuationCompletionThreads,
+                continuationCompletionThreads,
+                0,
+                MILLISECONDS,
+                new ArrayBlockingQueue<>(continuationLimit),
+                daemonThreadsNamed("transaction-continuation-completion-%s"));
     }
 
     Lease acquireSubmission()
@@ -118,9 +149,37 @@ final class TransactionRequestCapacity
                 .entity(entity).build());
     }
 
-    Executor completions()
+    Executor completions(RequestClass requestClass)
     {
-        return completions;
+        return switch (requestClass) {
+            case SUBMISSION -> submissionCompletions;
+            case CONTINUATION -> continuationCompletions;
+        };
+    }
+
+    Executor completions(Lease lease)
+    {
+        return completions(lease.requestClass);
+    }
+
+    Executor submissionCompletions()
+    {
+        return submissionCompletions;
+    }
+
+    Executor continuationCompletions()
+    {
+        return continuationCompletions;
+    }
+
+    int submissionCompletionThreads()
+    {
+        return submissionCompletionThreads;
+    }
+
+    int continuationCompletionThreads()
+    {
+        return continuationCompletionThreads;
     }
 
     void shutdown()
@@ -137,10 +196,14 @@ final class TransactionRequestCapacity
 
     private void stopWhenDrained()
     {
-        if (stopping.get()
-                && submissionPermits.availablePermits() == submissionLimit
-                && continuationPermits.availablePermits() == continuationLimit) {
-            completions.shutdown();
+        if (!stopping.get()) {
+            return;
+        }
+        if (submissionPermits.availablePermits() == submissionLimit) {
+            submissionCompletions.shutdown();
+        }
+        if (continuationPermits.availablePermits() == continuationLimit) {
+            continuationCompletions.shutdown();
         }
     }
 

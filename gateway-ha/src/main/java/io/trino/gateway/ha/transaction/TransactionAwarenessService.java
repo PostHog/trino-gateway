@@ -63,7 +63,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
-import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -75,6 +74,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -104,6 +105,12 @@ public class TransactionAwarenessService
     private static final long LEDGER_RETENTION_INTERVAL_SECONDS = 300;
     // Bounds one run; a remaining backlog continues on the next run.
     private static final int LEDGER_RETENTION_MAX_BATCHES = 1000;
+    // Small epsilon for inverse-load weighting (1 / (load + epsilon)) when comparing loaded cells.
+    private static final double INVERSE_LOAD_EPSILON = 1e-6;
+    // Floating-point tolerance when detecting candidates tied at the same effective load.
+    private static final double LOAD_TIE_EPSILON = 1e-9;
+    // Bounded exploration share for healthy candidates with unknown load when reporting cells are busy.
+    private static final double UNKNOWN_LOAD_EXPLORATION_PROBABILITY = 0.10;
     private static final String ADMISSION_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".admission";
     private static final String RESPONSE_RECEIVED_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".responseReceived";
     private static final String CAPACITY_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".capacity";
@@ -122,6 +129,7 @@ public class TransactionAwarenessService
     private final PoolLifecycleConfiguration poolConfig;
     private final boolean loadAwarePooledRouting;
     private final RecentDispatches recentDispatches;
+    private final PendingSelections pendingSelections = new PendingSelections();
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
     private volatile Random random;
     private volatile LongSupplier nanoTime = System::nanoTime;
@@ -457,29 +465,143 @@ public class TransactionAwarenessService
         List<PoolStore.Candidate> eligible = new ArrayList<>(pooled.candidates().stream()
                 .filter(candidate -> registrations.contains(candidate.backendName()))
                 .toList());
-        Collections.shuffle(eligible, random());
+        Random rand = random();
+        Collections.shuffle(eligible, rand);
         if (!loadAwarePooledRouting) {
             eligible.sort(Comparator.comparing(candidate -> cachedHealth(candidate.backendName()) ? 0 : 1));
             return eligible;
         }
-        // Advisory only. Read health and effective load once per candidate at a single timestamp so
-        // concurrent stats updates or time progression cannot make the comparator inconsistent.
-        // Eligible candidates were already shuffled above, so ties in (health, effectiveLoad) break
-        // randomly while Java's stable sort preserves unbiased tie ordering.
-        //
-        // Normalized least-loaded across all healthy cells eliminates P2C's idle-cell miss rate. The
-        // per-backend exponentially decaying local dispatch penalty (scaled by worker count) spreads
-        // bursts between monitor refreshes so concurrent submissions never herd onto one cell.
-        Map<PoolStore.Candidate, Integer> health = new HashMap<>();
-        Map<PoolStore.Candidate, Double> load = new HashMap<>();
-        long nowNanos = nanoTime.getAsLong();
+        // Advisory only. Partition into healthy and unhealthy tiers (preserving the shuffled order
+        // within each tier) and read stats once per candidate at a single timestamp so concurrent stats
+        // updates or time progression cannot make ordering inconsistent.
+        List<PoolStore.Candidate> healthy = new ArrayList<>();
+        List<PoolStore.Candidate> unhealthy = new ArrayList<>();
         for (PoolStore.Candidate candidate : eligible) {
-            String backendName = candidate.backendName();
-            health.put(candidate, cachedHealth(backendName) ? 0 : 1);
-            load.put(candidate, effectiveLoad(backendName, nowNanos));
+            if (cachedHealth(candidate.backendName())) {
+                healthy.add(candidate);
+            }
+            else {
+                unhealthy.add(candidate);
+            }
         }
-        eligible.sort(Comparator.<PoolStore.Candidate>comparingInt(health::get).thenComparingDouble(load::get));
-        return eligible;
+        long nowNanos = nanoTime.getAsLong();
+        boolean healthyIsBestTier = !healthy.isEmpty();
+        List<PoolStore.Candidate> ordered = new ArrayList<>(eligible.size());
+        if (!healthy.isEmpty()) {
+            ordered.addAll(orderTier(healthy, true, nowNanos, rand));
+        }
+        if (!unhealthy.isEmpty()) {
+            ordered.addAll(orderTier(unhealthy, !healthyIsBestTier, nowNanos, rand));
+        }
+        return ordered;
+    }
+
+    private record ScoredCandidate(PoolStore.Candidate candidate, double effectiveLoad, boolean zeroWorkers) {}
+
+    private List<PoolStore.Candidate> orderTier(List<PoolStore.Candidate> tier, boolean bestTier, long nowNanos, Random rand)
+    {
+        if (tier.size() <= 1) {
+            return tier;
+        }
+        List<Optional<ClusterStats>> tierStats = new ArrayList<>(tier.size());
+        for (PoolStore.Candidate candidate : tier) {
+            tierStats.add(cachedStats(candidate.backendName()));
+        }
+        // Normalize by worker count only when every reporting candidate in this health tier has a
+        // positive worker count; otherwise compare the whole tier in consistent raw load units.
+        boolean normalize = BackendLoad.canNormalizeTier(tierStats);
+        List<ScoredCandidate> scored = new ArrayList<>(tier.size());
+        for (int index = 0; index < tier.size(); index++) {
+            PoolStore.Candidate candidate = tier.get(index);
+            Optional<ClusterStats> stats = tierStats.get(index);
+            boolean zeroWorkers = BackendLoad.hasExplicitZeroWorkers(stats);
+            double load = effectiveLoad(candidate.backendName(), stats, normalize, nowNanos);
+            scored.add(new ScoredCandidate(candidate, load, zeroWorkers));
+        }
+        scored.sort(Comparator.comparingDouble(ScoredCandidate::effectiveLoad)
+                .thenComparingInt(item -> item.zeroWorkers() ? 1 : 0));
+
+        if (bestTier) {
+            selectPrimaryCandidate(scored, rand);
+        }
+        List<PoolStore.Candidate> result = new ArrayList<>(scored.size());
+        for (ScoredCandidate item : scored) {
+            result.add(item.candidate());
+        }
+        return result;
+    }
+
+    private static void selectPrimaryCandidate(List<ScoredCandidate> scored, Random rand)
+    {
+        int finiteCount = 0;
+        while (finiteCount < scored.size() && Double.isFinite(scored.get(finiteCount).effectiveLoad())) {
+            finiteCount++;
+        }
+        if (finiteCount == 0) {
+            // Every candidate has unknown load or zero workers; explorable unknown-load candidates
+            // already precede zero-worker candidates in shuffled order.
+            return;
+        }
+
+        double firstLoad = scored.get(0).effectiveLoad();
+        int tiedMinEnd = 1;
+        while (tiedMinEnd < finiteCount && Math.abs(scored.get(tiedMinEnd).effectiveLoad() - firstLoad) <= LOAD_TIE_EPSILON) {
+            tiedMinEnd++;
+        }
+
+        // Confirmed-idle cells (effectiveLoad == 0) are always selected first (0% miss rate),
+        // breaking ties uniformly at random when multiple cells are idle.
+        if (firstLoad <= 0.0) {
+            if (tiedMinEnd > 1) {
+                promote(scored, rand.nextInt(tiedMinEnd));
+            }
+            return;
+        }
+
+        // When all reporting cells are loaded, reserve bounded exploration for healthy candidates
+        // with unknown load (excluding cells that explicitly reported 0 workers) so partial scrape
+        // dropout cannot permanently sideline a healthy cell.
+        List<Integer> explorableUnknown = new ArrayList<>();
+        for (int index = finiteCount; index < scored.size(); index++) {
+            if (!scored.get(index).zeroWorkers()) {
+                explorableUnknown.add(index);
+            }
+        }
+        if (!explorableUnknown.isEmpty() && rand.nextDouble() < UNKNOWN_LOAD_EXPLORATION_PROBABILITY) {
+            promote(scored, explorableUnknown.get(rand.nextInt(explorableUnknown.size())));
+            return;
+        }
+
+        // Multiple candidates tied at the minimum loaded score: pick uniformly at random.
+        if (tiedMinEnd > 1) {
+            promote(scored, rand.nextInt(tiedMinEnd));
+            return;
+        }
+
+        // When 0 < load1 < load2 across the top two reporting candidates, pick between them with
+        // inverse-load weights so multiple replicas sharing the same cached snapshot spread traffic
+        // proportionally instead of herding onto one cell for the entire refresh interval.
+        if (finiteCount >= 2) {
+            double secondLoad = scored.get(1).effectiveLoad();
+            int secondTiedEnd = 2;
+            while (secondTiedEnd < finiteCount && Math.abs(scored.get(secondTiedEnd).effectiveLoad() - secondLoad) <= LOAD_TIE_EPSILON) {
+                secondTiedEnd++;
+            }
+            int secondIndex = secondTiedEnd > 2 ? 1 + rand.nextInt(secondTiedEnd - 1) : 1;
+            double weight1 = 1.0 / (firstLoad + INVERSE_LOAD_EPSILON);
+            double weight2 = 1.0 / (secondLoad + INVERSE_LOAD_EPSILON);
+            if (rand.nextDouble() * (weight1 + weight2) >= weight1) {
+                promote(scored, secondIndex);
+            }
+        }
+    }
+
+    private static void promote(List<ScoredCandidate> scored, int index)
+    {
+        if (index > 0) {
+            ScoredCandidate chosen = scored.remove(index);
+            scored.add(0, chosen);
+        }
     }
 
     /**
@@ -528,6 +650,9 @@ public class TransactionAwarenessService
             }
             attempts++;
             lease.remaining();
+            if (loadAwarePooledRouting) {
+                pendingSelections.increment(candidate.backendName());
+            }
             try {
                 Admission admission = store.admitPooledMember(group, candidate.backendName(), owner, gate);
                 if (loadAwarePooledRouting) {
@@ -544,6 +669,11 @@ public class TransactionAwarenessService
                     throw rejection;
                 }
                 lastRejection = rejection;
+            }
+            finally {
+                if (loadAwarePooledRouting) {
+                    pendingSelections.decrement(candidate.backendName());
+                }
             }
         }
         if (lastRejection != null) {
@@ -580,21 +710,21 @@ public class TransactionAwarenessService
     }
 
     /**
-     * Advisory: unknown statistics, or a failure to read them, give the highest load.
+     * Advisory: unknown statistics, explicit zero workers, or a failure to read them give the highest load.
      */
-    private double effectiveLoad(String backendName, long nowNanos)
+    private double effectiveLoad(String backendName, Optional<ClusterStats> stats, boolean normalize, long nowNanos)
     {
-        Optional<ClusterStats> stats = cachedStats(backendName);
-        double baseLoad = BackendLoad.load(stats);
+        double baseLoad = BackendLoad.rawLoad(stats);
         if (!Double.isFinite(baseLoad)) {
             return Double.POSITIVE_INFINITY;
         }
-        double local = recentDispatches.decayedCount(backendName, nowNanos);
-        if (local == 0.0) {
-            return baseLoad;
+        double local = recentDispatches.decayedCount(backendName, nowNanos) + pendingSelections.count(backendName);
+        double totalRaw = baseLoad + local;
+        if (!normalize) {
+            return totalRaw;
         }
-        int workers = BackendLoad.workerCount(stats);
-        return baseLoad + local / Math.max(1, workers);
+        int workers = BackendLoad.workerCount(stats).orElseThrow();
+        return totalRaw / workers;
     }
 
     private Optional<ClusterStats> cachedStats(String backendName)
@@ -611,12 +741,41 @@ public class TransactionAwarenessService
         }
     }
 
+    static final class PendingSelections
+    {
+        private final ConcurrentHashMap<String, AtomicInteger> counts = new ConcurrentHashMap<>();
+
+        void increment(String backendName)
+        {
+            counts.compute(backendName, (_, counter) -> {
+                if (counter == null) {
+                    return new AtomicInteger(1);
+                }
+                counter.incrementAndGet();
+                return counter;
+            });
+        }
+
+        void decrement(String backendName)
+        {
+            counts.computeIfPresent(backendName, (_, counter) -> counter.decrementAndGet() <= 0 ? null : counter);
+        }
+
+        int count(String backendName)
+        {
+            AtomicInteger counter = counts.get(backendName);
+            return counter == null ? 0 : Math.max(0, counter.get());
+        }
+    }
+
     static final class RecentDispatches
     {
-        private static final double EPSILON = 1e-6;
+        private static final double EPSILON = 1e-3;
         private static final int PRUNE_THRESHOLD = 64;
+        private static final long UNSCHEDULED = Long.MIN_VALUE;
         private final long decayTauNanos;
         private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+        private final AtomicLong nextPruneNanos = new AtomicLong(UNSCHEDULED);
 
         private record Entry(double count, long updatedNanos) {}
 
@@ -629,8 +788,38 @@ public class TransactionAwarenessService
         {
             entries.compute(backendName, (_, entry) -> new Entry((entry == null ? 0.0 : decay(entry, nowNanos)) + 1.0, nowNanos));
             if (entries.size() > PRUNE_THRESHOLD) {
-                entries.entrySet().removeIf(item -> decay(item.getValue(), nowNanos) < EPSILON);
+                maybePrune(nowNanos);
             }
+        }
+
+        private void maybePrune(long nowNanos)
+        {
+            long scheduled = nextPruneNanos.get();
+            if (scheduled == UNSCHEDULED) {
+                if (nextPruneNanos.compareAndSet(UNSCHEDULED, nextSchedule(nowNanos))) {
+                    prune(nowNanos);
+                }
+                return;
+            }
+            if (nowNanos - scheduled >= 0 && nextPruneNanos.compareAndSet(scheduled, nextSchedule(nowNanos))) {
+                prune(nowNanos);
+            }
+        }
+
+        private long nextSchedule(long nowNanos)
+        {
+            long next = nowNanos + decayTauNanos;
+            return next == UNSCHEDULED ? next + 1 : next;
+        }
+
+        private void prune(long nowNanos)
+        {
+            entries.entrySet().removeIf(item -> decay(item.getValue(), nowNanos) < EPSILON);
+        }
+
+        int size()
+        {
+            return entries.size();
         }
 
         double decayedCount(String backendName, long nowNanos)
@@ -724,7 +913,13 @@ public class TransactionAwarenessService
 
     public Executor completionExecutor()
     {
-        return capacity.completions();
+        return capacity.continuationCompletions();
+    }
+
+    public Executor completionExecutor(RequestContext context)
+    {
+        requireNonNull(context, "context is null");
+        return capacity.completions(context.lease);
     }
 
     public <T> T completionPhase(Supplier<T> action)

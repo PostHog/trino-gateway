@@ -30,9 +30,17 @@ pool protocol; stock release artifacts and the quickstart are not a pooled
 deployment. Enable both transaction-awareness and pool flags explicitly.
 Pooled mode requires PostgreSQL, separate runtime identity and administration
 keys, hostname mappings, and certified coordinator process identities. See
-[pooled routing](pooled-routing.md). No stock router module, rule file, cookie,
-or header may bypass pool admission. Keep deployment credentials and execution
-receipts outside this repository.
+[pooled routing](pooled-routing.md). When `transactionAwareness.enabled` is
+`true`, Gateway also enables its pooled `GatewayDataSource`
+(`dataStore.maximumPoolSize`, default `4`, range `2..100`), reserving one
+connection for completions and `maximumPoolSize - 1` for request admissions.
+Size `dataStore.maximumPoolSize` alongside
+`transactionAwareness.maxInFlightRequests`,
+`transactionAwareness.maxInFlightContinuations` (defaults to
+`maxInFlightRequests * 4`), and `transactionAwareness.completionThreads` while
+staying within PostgreSQL `max_connections` across all Gateway replicas. No
+stock router module, rule file, cookie, or header may bypass pool admission.
+Keep deployment credentials and execution receipts outside this repository.
 
 ## Requirements
 
@@ -278,8 +286,9 @@ dataStore:
 ```
 
 Order pooled members by load (queued queries plus running queries, with extra
-weight for memory pressure) with the setting below. Refer to
-[pooled routing](pooled-routing.md#load-aware-ordering).
+weight for memory pressure, optionally normalized by worker count when every
+reporting member in the tier reports positive workers) with the setting below.
+Refer to [pooled routing](pooled-routing.md#load-aware-ordering).
 
 ```yaml
 routing:
@@ -675,6 +684,7 @@ It is active only when `routing.loadAwarePooledRoutingEnabled` is `true`.
 | `monitor.loadRunningQueriesQuery` | empty | PromQL for running queries. Required when the URL is set. |
 | `monitor.loadReservedMemoryQuery` | empty | PromQL for reserved query memory in bytes. Optional. |
 | `monitor.loadMaxMemoryQuery` | empty | PromQL for maximum query memory in bytes. Optional. |
+| `monitor.loadWorkerCountQuery` | empty | PromQL for active worker count per backend. Optional. Used for same-unit per-worker normalization when every reporting member in the tier reports positive workers. |
 | `monitor.loadQueryTimeout` | `5s` | Maximum wait for all queries in one refresh. Must be shorter than `taskDelay`. |
 
 Each query must return series with a `backend` label equal to the backend name.

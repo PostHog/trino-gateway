@@ -174,43 +174,96 @@ final class TestBackendLoad
         ClusterStats narrow = ClusterStats.builder("narrow")
                 .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(3), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
                 .build();
-        assertThat(BackendLoad.workerCount(wide)).isEqualTo(8);
-        assertThat(BackendLoad.workerCount(narrow)).isEqualTo(4);
+        assertThat(BackendLoad.workerCount(wide)).hasValue(8);
+        assertThat(BackendLoad.workerCount(narrow)).hasValue(4);
+        assertThat(BackendLoad.rawLoad(wide)).isCloseTo(4.0, within(1e-9));
+        assertThat(BackendLoad.rawLoad(narrow)).isCloseTo(3.0, within(1e-9));
         assertThat(BackendLoad.load(wide)).isCloseTo(0.5, within(1e-9));
         assertThat(BackendLoad.load(narrow)).isCloseTo(0.75, within(1e-9));
         assertThat(BackendLoad.load(wide)).isLessThan(BackendLoad.load(narrow));
     }
 
     @Test
-    void workerCountFallsBackCleanlyWhenUnsetOrZero()
+    void workerCountIsolatesExternalSourceAndTreatsExplicitZeroWorkersAsUnready()
     {
-        // Monitor worker count normalizes when external worker count is absent.
+        // Monitor worker count normalizes when external load is absent.
         ClusterStats monitorWorkers = stats("a", 2, 4, 0, 100).toBuilder().numWorkerNodes(4).build();
+        assertThat(BackendLoad.workerCount(monitorWorkers)).hasValue(4);
         assertThat(BackendLoad.load(monitorWorkers)).isCloseTo(1.5, within(1e-9));
 
         // External worker count overrides monitor worker count when present.
         ClusterStats externalOverrides = monitorWorkers.toBuilder()
                 .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
                 .build();
+        assertThat(BackendLoad.workerCount(externalOverrides)).hasValue(8);
         assertThat(BackendLoad.load(externalOverrides)).isCloseTo(0.5, within(1e-9));
 
-        // External load without worker count falls back to monitor numWorkerNodes.
-        ClusterStats externalFallback = monitorWorkers.toBuilder()
+        // External load without worker count never mixes in monitor numWorkerNodes.
+        ClusterStats externalNoWorkers = monitorWorkers.toBuilder()
                 .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty())))
                 .build();
-        assertThat(BackendLoad.load(externalFallback)).isCloseTo(1.0, within(1e-9));
+        assertThat(BackendLoad.workerCount(externalNoWorkers)).isEmpty();
+        assertThat(BackendLoad.hasExplicitZeroWorkers(externalNoWorkers)).isFalse();
+        assertThat(BackendLoad.rawLoad(externalNoWorkers)).isEqualTo(4.0);
+        assertThat(BackendLoad.load(externalNoWorkers)).isEqualTo(4.0);
 
-        // Zero workers never divides by zero; falls back to unnormalized raw load.
-        ClusterStats zeroWorkers = ClusterStats.builder("zero")
+        // Explicit zero workers from external source scores POSITIVE_INFINITY even with 0 queries.
+        ClusterStats zeroWorkersIdle = ClusterStats.builder("zero-idle")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(0), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(0))))
+                .build();
+        assertThat(BackendLoad.workerCount(zeroWorkersIdle)).hasValue(0);
+        assertThat(BackendLoad.hasExplicitZeroWorkers(zeroWorkersIdle)).isTrue();
+        assertThat(BackendLoad.rawLoad(zeroWorkersIdle)).isInfinite();
+        assertThat(BackendLoad.load(zeroWorkersIdle)).isInfinite();
+
+        ClusterStats zeroWorkersBusy = ClusterStats.builder("zero-busy")
                 .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(1), OptionalInt.of(3), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(0))))
                 .build();
-        assertThat(BackendLoad.load(zeroWorkers)).isEqualTo(4.0);
+        assertThat(BackendLoad.rawLoad(zeroWorkersBusy)).isInfinite();
+        assertThat(BackendLoad.load(zeroWorkersBusy)).isInfinite();
 
         // Unknown query counts remain infinite even when worker count is known.
         ClusterStats unknownCounts = ClusterStats.builder("unknown")
                 .externalLoad(Optional.of(new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
                 .build();
+        assertThat(BackendLoad.rawLoad(unknownCounts)).isInfinite();
         assertThat(BackendLoad.load(unknownCounts)).isInfinite();
+    }
+
+    @Test
+    void tierEffectiveLoadsNormalizeOnlyWhenEveryReportingCandidateHasPositiveWorkers()
+    {
+        ClusterStats wide = ClusterStats.builder("wide")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
+                .build();
+        ClusterStats narrow = ClusterStats.builder("narrow")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(3), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
+                .build();
+        ClusterStats unknown = ClusterStats.builder("unknown")
+                .externalLoad(Optional.of(ExternalLoad.unknown()))
+                .build();
+        ClusterStats zeroWorkers = ClusterStats.builder("zero")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(0), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(0))))
+                .build();
+        ClusterStats missingWorkers = ClusterStats.builder("missing-workers")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(2), OptionalLong.empty(), OptionalLong.empty())))
+                .build();
+
+        // Non-reporting (unknown) and zero-worker candidates stay POSITIVE_INFINITY and do not prevent
+        // normalization among reporting candidates that all have positive workers.
+        Map<String, Double> normalized = BackendLoad.effectiveLoads(List.of(wide, narrow, unknown, zeroWorkers));
+        assertThat(normalized.get("wide")).isCloseTo(0.5, within(1e-9));
+        assertThat(normalized.get("narrow")).isCloseTo(0.75, within(1e-9));
+        assertThat(normalized.get("unknown")).isInfinite();
+        assertThat(normalized.get("zero")).isInfinite();
+
+        // When ANY reporting candidate lacks a worker count, the entire tier uses consistent raw units
+        // (never mixing queries/worker with raw queries), while zero-worker still scores POSITIVE_INFINITY.
+        Map<String, Double> rawFallback = BackendLoad.effectiveLoads(List.of(wide, missingWorkers, zeroWorkers));
+        assertThat(rawFallback.get("missing-workers")).isCloseTo(2.0, within(1e-9));
+        assertThat(rawFallback.get("wide")).isCloseTo(4.0, within(1e-9));
+        assertThat(rawFallback.get("zero")).isInfinite();
+        assertThat(rawFallback.get("missing-workers")).isLessThan(rawFallback.get("wide"));
     }
 
     private static ClusterStats stats(String name, int queued, int running, long reserved, long max)

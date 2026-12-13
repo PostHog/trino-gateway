@@ -121,9 +121,9 @@ class TestTransactionRequestCapacity
             capacity.shutdown();
             assertOverloaded(capacity::acquireSubmission);
             assertOverloaded(capacity::acquireContinuation);
-            // Submitting all combined submission + continuation completions never overflows the queue.
+            // Submitting all combined submission + continuation completions never overflows either queue.
             for (TransactionRequestCapacity.Lease lease : leases) {
-                capacity.completions().execute(() -> {
+                capacity.completions(lease).execute(() -> {
                     peak.accumulateAndGet(active.incrementAndGet(), Math::max);
                     running.countDown();
                     try {
@@ -154,29 +154,116 @@ class TestTransactionRequestCapacity
     }
 
     @Test
-    void shutdownWaitsForBothSubmissionAndContinuationPoolsToDrain()
+    void blockedSubmissionCompletionsDoNotStarveContinuationCompletions()
+            throws Exception
+    {
+        for (int completionThreads : new int[] {1, 4, 16}) {
+            TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+            config.setMaxInFlightRequests(4);
+            config.setMaxInFlightContinuations(12);
+            config.setCompletionThreads(completionThreads);
+            TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
+
+            int submissionThreads = capacity.submissionCompletionThreads();
+            CountDownLatch allSubmissionWorkersBlocked = new CountDownLatch(submissionThreads);
+            CountDownLatch releaseSubmissions = new CountDownLatch(1);
+            CountDownLatch submissionsFinished = new CountDownLatch(submissionThreads);
+            try {
+                for (int index = 0; index < submissionThreads; index++) {
+                    TransactionRequestCapacity.Lease lease = capacity.acquireSubmission();
+                    capacity.completions(lease).execute(() -> {
+                        allSubmissionWorkersBlocked.countDown();
+                        try {
+                            assertThat(releaseSubmissions.await(5, SECONDS)).isTrue();
+                        }
+                        catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        finally {
+                            lease.close();
+                            submissionsFinished.countDown();
+                        }
+                    });
+                }
+                assertThat(allSubmissionWorkersBlocked.await(5, SECONDS)).isTrue();
+
+                // While EVERY submission completion thread is blocked, continuation completions still
+                // execute and complete immediately on their dedicated executor.
+                CountDownLatch continuationsDone = new CountDownLatch(6);
+                for (int index = 0; index < 6; index++) {
+                    TransactionRequestCapacity.Lease cont = capacity.acquireContinuation();
+                    capacity.completions(cont).execute(() -> {
+                        try {
+                            continuationsDone.countDown();
+                        }
+                        finally {
+                            cont.close();
+                        }
+                    });
+                }
+                assertThat(continuationsDone.await(5, SECONDS)).isTrue();
+            }
+            finally {
+                releaseSubmissions.countDown();
+            }
+            assertThat(submissionsFinished.await(5, SECONDS)).isTrue();
+            capacity.shutdown();
+        }
+    }
+
+    @Test
+    void completionThreadsSplitProportionallyAcrossSubmissionAndContinuationPools()
+    {
+        assertThreadSplit(16, 48, 16, 4, 12);
+        assertThreadSplit(16, 64, 4, 1, 3);
+        assertThreadSplit(1, 1, 1, 1, 1);
+        assertThreadSplit(16, 1, 10, 9, 1);
+        assertThreadSplit(1, 16, 10, 1, 9);
+    }
+
+    private static void assertThreadSplit(int submissions, int continuations, int totalThreads, int expectedSub, int expectedCont)
+    {
+        TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+        config.setMaxInFlightRequests(submissions);
+        config.setMaxInFlightContinuations(continuations);
+        config.setCompletionThreads(totalThreads);
+        TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
+        try {
+            assertThat(capacity.submissionCompletionThreads()).isEqualTo(expectedSub);
+            assertThat(capacity.continuationCompletionThreads()).isEqualTo(expectedCont);
+        }
+        finally {
+            capacity.shutdown();
+        }
+    }
+
+    @Test
+    void shutdownWaitsForEachPoolToDrainBeforeShuttingDownItsExecutor()
             throws Exception
     {
         TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
         config.setMaxInFlightRequests(1);
         config.setMaxInFlightContinuations(1);
-        config.setCompletionThreads(1);
+        config.setCompletionThreads(2);
         TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
         TransactionRequestCapacity.Lease submission = capacity.acquireSubmission();
         TransactionRequestCapacity.Lease continuation = capacity.acquireContinuation();
         capacity.shutdown();
 
-        // Releasing only the submission permit must NOT shut down the completion executor while
-        // the continuation permit is still active.
+        // Releasing only the submission permit shuts down submissionCompletions once drained,
+        // while continuationCompletions remains active until the continuation permit drains.
         submission.close();
+        assertThatThrownBy(() -> capacity.submissionCompletions().execute(() -> {}))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
         CountDownLatch continuationCompleted = new CountDownLatch(1);
-        capacity.completions().execute(() -> {
+        capacity.continuationCompletions().execute(() -> {
             continuation.close();
             continuationCompleted.countDown();
         });
         assertThat(continuationCompleted.await(5, SECONDS)).isTrue();
-        // Once both pools have drained, the completion executor shuts down and rejects further work.
-        assertThatThrownBy(() -> capacity.completions().execute(() -> {}))
+        // Once the continuation pool drains, continuationCompletions also shuts down.
+        assertThatThrownBy(() -> capacity.continuationCompletions().execute(() -> {}))
                 .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
     }
 

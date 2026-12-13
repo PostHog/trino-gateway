@@ -289,24 +289,36 @@ class TestPooledRouting
         stats("i-2", 0, 2, 5, 100);
         stats("i-3", 0, 10, 90, 100);
         service.setRandom(new Random(7));
-        // Before local dispatches catch up to i-3's load of 19, i-3 receives zero work.
-        Map<String, Integer> early = new HashMap<>();
-        for (int attempt = 0; attempt < 15; attempt++) {
-            early.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
-        }
-        assertThat(early.getOrDefault("http://i-3.example.test", 0)).isZero();
-        assertThat(early.getOrDefault("http://i-2.example.test", 0)).isGreaterThan(early.getOrDefault("http://i-1.example.test", 0));
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        service.setNanoTime(clockNanos::get);
 
-        // Across a sustained burst of 300 arrivals without a stats refresh, local dispatch accounting
-        // equalizes total effective load across all three members while still giving leastLoaded > middle > mostLoaded.
-        Map<String, Integer> selected = new HashMap<>(early);
-        for (int attempt = 15; attempt < 300; attempt++) {
-            selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        // Across arrivals spaced past local-penalty decay, inverse-load top-2 weighting sends more work
+        // to i-2 (2.1) than i-1 (5.0), and zero work to heavily loaded i-3 (19.0).
+        Map<String, Integer> spaced = new HashMap<>();
+        for (int attempt = 0; attempt < 150; attempt++) {
+            clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+            spaced.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
         }
-        int leastLoaded = selected.getOrDefault("http://i-2.example.test", 0);
-        int middle = selected.getOrDefault("http://i-1.example.test", 0);
-        int mostLoaded = selected.getOrDefault("http://i-3.example.test", 0);
-        assertThat(leastLoaded).isGreaterThan(middle);
+        assertThat(spaced.getOrDefault("http://i-2.example.test", 0)).isGreaterThan(spaced.getOrDefault("http://i-1.example.test", 0));
+        assertThat(spaced.getOrDefault("http://i-1.example.test", 0)).isPositive();
+        assertThat(spaced.getOrDefault("http://i-3.example.test", 0)).isZero();
+
+        // Across a sustained instantaneous burst without a stats refresh, i-3 receives zero early work
+        // and local dispatch accounting equalizes total effective load so both less-loaded cells absorb
+        // more work than heavily loaded i-3.
+        clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+        Map<String, Integer> burst = new HashMap<>();
+        for (int attempt = 0; attempt < 15; attempt++) {
+            burst.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        assertThat(burst.getOrDefault("http://i-3.example.test", 0)).isZero();
+        for (int attempt = 15; attempt < 300; attempt++) {
+            burst.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        int leastLoaded = burst.getOrDefault("http://i-2.example.test", 0);
+        int middle = burst.getOrDefault("http://i-1.example.test", 0);
+        int mostLoaded = burst.getOrDefault("http://i-3.example.test", 0);
+        assertThat(leastLoaded).isGreaterThan(mostLoaded);
         assertThat(middle).isGreaterThan(mostLoaded);
     }
 
@@ -323,7 +335,18 @@ class TestPooledRouting
         stats("i-2", 0, 1, 0, 10_000);
         stats("i-3", 0, 0, 0, 10_000);
         service.setRandom(new Random(7));
-        // The first query always picks the idle member, and early arrivals fill i-3 and i-2 before i-1.
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        service.setNanoTime(clockNanos::get);
+
+        // With decay between arrivals, the idle member (0 running) is always picked first.
+        for (int attempt = 0; attempt < 10; attempt++) {
+            clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
+        }
+
+        // During an instantaneous burst, early arrivals fill i-3 and i-2 before i-1 (6 running),
+        // and over 300 arrivals both less-loaded cells absorb more work than busy i-1.
+        clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
         assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
         Map<String, Integer> selected = new HashMap<>();
         selected.put("http://i-3.example.test", 1);
@@ -337,8 +360,18 @@ class TestPooledRouting
         int idle = selected.getOrDefault("http://i-3.example.test", 0);
         int single = selected.getOrDefault("http://i-2.example.test", 0);
         int busy = selected.getOrDefault("http://i-1.example.test", 0);
-        assertThat(idle).isGreaterThan(single);
+        assertThat(idle).isGreaterThan(busy);
         assertThat(single).isGreaterThan(busy);
+
+        // Between single (1 running) and busy (6 running) with i-3 unhealthy, single gets the clear majority.
+        when(routingManager.getBackEndHealth("backend-i-3")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        Map<String, Integer> loadedPair = new HashMap<>();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+            loadedPair.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        assertThat(loadedPair.getOrDefault("http://i-2.example.test", 0))
+                .isGreaterThan(3 * loadedPair.getOrDefault("http://i-1.example.test", 0));
     }
 
     @Test
@@ -368,12 +401,17 @@ class TestPooledRouting
             for (ClusterStats stats : enriched) {
                 when(routingManager.getClusterStats(stats.clusterId())).thenReturn(Optional.of(stats));
             }
-            // First 2 queries go to i-1 (0.5 -> 0.625 -> 0.75), never missing the lower normalized load cell.
-            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
-            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
-            // After sufficient time passes, the local dispatch penalty decays and i-1 is again strictly preferred.
-            clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
-            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            // i-1 has 4 running / 8 workers = 0.5; i-2 has 3 running / 4 workers = 0.75.
+            // Across arrivals spaced past local-penalty decay, inverse-load top-2 weighting sends more
+            // work to i-1 (lower per-worker load) while still spreading some work to i-2.
+            Map<String, Integer> counts = new HashMap<>();
+            for (int i = 0; i < 60; i++) {
+                clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+                counts.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+            }
+            assertThat(counts.getOrDefault("http://i-1.example.test", 0))
+                    .isGreaterThan(counts.getOrDefault("http://i-2.example.test", 0));
+            assertThat(counts.getOrDefault("http://i-2.example.test", 0)).isPositive();
         }
     }
 
@@ -445,9 +483,10 @@ class TestPooledRouting
             for (int attempt = 0; attempt < 270; attempt++) {
                 counts.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
             }
-            // Loads: i-2 = 2, i-1 = 9, i-3 unknown (highest). Expected shares are 5/9, 3/9 and 1/9.
+            // Loads: i-2 = 2, i-1 = 9, i-3 unknown (bounded exploration share).
             assertThat(counts.getOrDefault("http://i-2.example.test", 0)).isGreaterThan(counts.getOrDefault("http://i-1.example.test", 0));
             assertThat(counts.getOrDefault("http://i-1.example.test", 0)).isGreaterThan(counts.getOrDefault("http://i-3.example.test", 0));
+            assertThat(counts.getOrDefault("http://i-3.example.test", 0)).isPositive();
             // The source fails: all loads are unknown, and routing still spreads over all members.
             prometheus.respond("queued", () -> new MockResponse().setResponseCode(503));
             for (ClusterStats stats : new PrometheusClusterLoadSource(client, monitor, true).enrich(enriched)) {

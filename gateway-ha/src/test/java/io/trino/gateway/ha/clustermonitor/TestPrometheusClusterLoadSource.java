@@ -305,11 +305,40 @@ final class TestPrometheusClusterLoadSource
         assertThat(BackendLoad.load(partial.get(0))).isEqualTo(1.0);
         assertThat(partial.get(1).externalLoad().orElseThrow().workerCount()).isEmpty();
         assertThat(BackendLoad.load(partial.get(1))).isEqualTo(4.0);
+        // Comparing the tier uses consistent raw units because b2 lacks a worker count.
+        Map<String, Double> tierLoads = BackendLoad.effectiveLoads(partial);
+        assertThat(tierLoads.get("b1")).isEqualTo(5.0);
+        assertThat(tierLoads.get("b2")).isEqualTo(4.0);
 
         prometheus.respond("workers", () -> new MockResponse().setResponseCode(500));
         ClusterStats failed = source(configuration).enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
         assertThat(failed.externalLoad().orElseThrow().workerCount()).isEmpty();
         assertThat(BackendLoad.load(failed)).isEqualTo(5.0);
+    }
+
+    @Test
+    void zeroWorkerCountMarksBackendUnreadyEvenWhenIdle()
+    {
+        prometheus.vector("queued", Map.of("zero", "0", "ready", "0"));
+        prometheus.vector("running", Map.of("zero", "0", "ready", "4"));
+        prometheus.vector("workers", Map.of("zero", "0", "ready", "4"));
+        MonitorConfiguration configuration = configuration(false);
+        configuration.setLoadWorkerCountQuery("workers");
+
+        List<ClusterStats> stats = source(configuration).enrich(List.of(
+                health("zero", TrinoStatus.HEALTHY),
+                health("ready", TrinoStatus.HEALTHY)));
+        ClusterStats zero = stats.get(0);
+        ClusterStats ready = stats.get(1);
+        assertThat(zero.externalLoad().orElseThrow().workerCount()).isEqualTo(OptionalInt.of(0));
+        assertThat(BackendLoad.hasExplicitZeroWorkers(zero)).isTrue();
+        assertThat(BackendLoad.rawLoad(zero)).isInfinite();
+        assertThat(BackendLoad.load(zero)).isInfinite();
+        assertThat(BackendLoad.hasExplicitZeroWorkers(ready)).isFalse();
+        assertThat(BackendLoad.load(ready)).isEqualTo(1.0);
+        Map<String, Double> tierLoads = BackendLoad.effectiveLoads(stats);
+        assertThat(tierLoads.get("zero")).isInfinite();
+        assertThat(tierLoads.get("ready")).isEqualTo(1.0);
     }
 
     private static void assertUnknownLoad(List<ClusterStats> stats)

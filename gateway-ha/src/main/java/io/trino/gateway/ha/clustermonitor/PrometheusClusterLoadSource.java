@@ -24,7 +24,6 @@ import io.airlift.json.ObjectMapperProvider;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.MonitorConfiguration;
-import io.trino.gateway.ha.router.BackendLoad;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -167,7 +166,9 @@ public class PrometheusClusterLoadSource
             }
             // A query that returned no usable series has already logged its own reason.
             if (!queuedValues.isEmpty() && !runningValues.isEmpty() && !enriched.isEmpty()
-                    && enriched.stream().allMatch(clusterStats -> BackendLoad.load(clusterStats) == Double.POSITIVE_INFINITY)) {
+                    && enriched.stream().allMatch(clusterStats -> clusterStats.externalLoad()
+                    .map(load -> load.queuedQueryCount().isEmpty() || load.runningQueryCount().isEmpty())
+                    .orElse(true))) {
                 List<String> monitored = stats.stream().map(ClusterStats::clusterId).sorted().toList();
                 warn("Load source gave no backend both queued and running values. The backend label must equal the backend name. "
                         + "Monitored: %s; queued: %s; running: %s".formatted(sample(monitored), sample(queuedValues.keySet()), sample(runningValues.keySet())));
