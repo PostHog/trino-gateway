@@ -18,11 +18,16 @@ import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.StringResponseHandler.StringResponse;
+import io.trino.gateway.ha.clustermonitor.ClusterStats;
+import io.trino.gateway.ha.clustermonitor.ExternalLoad;
+import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.DataStoreConfiguration;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
+import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
 import io.trino.gateway.ha.router.GatewayBackendManager;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.RoutingManager;
 import io.trino.gateway.ha.router.schema.RoutingSelectorResponse;
 import io.trino.gateway.ha.transaction.TransactionStore.Admission;
 import io.trino.gateway.ha.transaction.TransactionStore.BackendRef;
@@ -48,9 +53,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.Random;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 
@@ -791,13 +800,159 @@ class TestTransactionAwarenessService
     void overloadIsRejectedBeforeDurableAdmissionOrProbe()
     {
         configureKnownQuery();
-        for (int index = 0; index < 16; index++) {
+        int continuationLimit = configuration.getTransactionAwareness().effectiveMaxInFlightContinuations();
+        for (int index = 0; index < continuationLimit; index++) {
             service.resolve(request("GET", CONTINUATION, Map.of()));
         }
         expectStatus(503, () -> service.resolve(
                 request("HEAD", CONTINUATION, Map.of())));
-        verify(store, times(16)).admitQuery(anyString(), any(), any(), any());
-        verify(httpClient, times(16)).execute(any(), any());
+        verify(store, times(continuationLimit)).admitQuery(anyString(), any(), any(), any());
+        verify(httpClient, times(continuationLimit)).execute(any(), any());
+    }
+
+    @Test
+    void exhaustingSubmissionsStillAllowsContinuationsAndCancellations()
+    {
+        service.shutdown();
+        configuration.getTransactionAwareness().setMaxInFlightRequests(2);
+        configuration.getTransactionAwareness().setMaxInFlightContinuations(4);
+        configuration.getTransactionAwareness().setCompletionThreads(2);
+        service = new TransactionAwarenessService(configuration, mock(Jdbi.class), backendManager, httpClient, selector, lifecycleStats);
+        store = construction.constructed().getLast();
+        pools = poolConstruction.constructed().getLast();
+        when(pools.routing("group")).thenReturn(new PoolStore.PoolRouting(true, List.of(new PoolStore.Candidate("blue", BACKEND.incarnation(), "blue", BACKEND.url(), "r-1", false)), ""));
+        when(store.admitPooledMember(eq("group"), eq("blue"), anyString(), any()))
+                .thenAnswer(_ -> new Admission(UUID.randomUUID(), BACKEND, "owner", null, null));
+        configureKnownQuery();
+
+        String basic = "Basic " + Base64.getEncoder().encodeToString("alice:synthetic-password".getBytes(UTF_8));
+        // Exhaust all submission permits with POST /v1/statement requests.
+        RoutingTargetResponse firstSub = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+        RoutingTargetResponse secondSub = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+        expectStatus(503, () -> service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic)))));
+
+        // Existing query GET polls, HEAD heartbeats, and DELETE cancellations MUST STILL SUCCEED!
+        RoutingTargetResponse getPoll = service.resolve(request("GET", CONTINUATION, Map.of()));
+        RoutingTargetResponse headBeat = service.resolve(request("HEAD", CONTINUATION, Map.of()));
+        RoutingTargetResponse deleteCancel = service.resolve(request("DELETE", CONTINUATION, Map.of()));
+        assertThat(getPoll.routingDestination().clusterHost()).isEqualTo(BACKEND.url());
+        assertThat(headBeat.routingDestination().clusterHost()).isEqualTo(BACKEND.url());
+        assertThat(deleteCancel.routingDestination().clusterHost()).isEqualTo(BACKEND.url());
+
+        // Release everything cleanly.
+        service.completeRequest(firstSub.modifiedRequest());
+        service.completeRequest(secondSub.modifiedRequest());
+        service.completeRequest(getPoll.modifiedRequest());
+        service.completeRequest(headBeat.modifiedRequest());
+        service.completeRequest(deleteCancel.modifiedRequest());
+        // After submissions release, new POST submissions succeed again.
+        RoutingTargetResponse thirdSub = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+        assertThat(thirdSub.routingDestination().clusterHost()).isEqualTo(BACKEND.url());
+        service.completeRequest(thirdSub.modifiedRequest());
+    }
+
+    @Test
+    void normalizedLeastLoadedRoutingNeverMissesIdleCellAndSpreadsBurstsByWorkerCount()
+    {
+        service.shutdown();
+        configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
+        configuration.getMonitor().setTaskDelay(new io.airlift.units.Duration(5, java.util.concurrent.TimeUnit.SECONDS));
+        service = new TransactionAwarenessService(configuration, mock(Jdbi.class), backendManager, httpClient, selector, lifecycleStats);
+        store = construction.constructed().getLast();
+        pools = poolConstruction.constructed().getLast();
+        RoutingManager routingManager = mock(RoutingManager.class);
+        service.setRoutingManager(routingManager);
+        service.setRandom(new Random(42));
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        service.setNanoTime(clockNanos::get);
+
+        List<String> names = List.of("cell-1", "cell-2", "cell-3", "cell-4", "cell-5");
+        Map<String, BackendRef> refs = new HashMap<>();
+        List<PoolStore.Candidate> candidates = new java.util.ArrayList<>();
+        List<ProxyBackendConfiguration> registered = new java.util.ArrayList<>();
+        for (String name : names) {
+            UUID inc = UUID.randomUUID();
+            String url = "http://" + name + ".example.test";
+            BackendRef ref = new BackendRef(name, inc, url, url, "group", "node-" + name, "abcde", "group");
+            refs.put(name, ref);
+            candidates.add(new PoolStore.Candidate(name, inc, name, url, "r-1", false));
+            ProxyBackendConfiguration b = new ProxyBackendConfiguration();
+            b.setName(name);
+            b.setRoutingGroup("group");
+            b.setProxyTo(url);
+            registered.add(b);
+            when(routingManager.getBackEndHealth(name)).thenReturn(Optional.of(TrinoStatus.HEALTHY));
+            when(store.admitPooledMember(eq("group"), eq(name), anyString(), any()))
+                    .thenAnswer(_ -> new Admission(UUID.randomUUID(), ref, "owner", null, null));
+        }
+        when(pools.routing("group")).thenReturn(new PoolStore.PoolRouting(true, candidates, ""));
+        when(backendManager.getAllBackends()).thenReturn(registered);
+        when(httpClient.execute(any(), any())).thenAnswer(call -> {
+            Request probe = call.getArgument(0);
+            String host = probe.getUri().getHost();
+            String name = host.substring(0, host.indexOf('.'));
+            StringResponse response = mock(StringResponse.class);
+            when(response.getStatusCode()).thenReturn(200);
+            when(response.getBody()).thenReturn("{\"coordinator\":true,\"starting\":false,\"nodeId\":\"node-" + name + "\",\"coordinatorId\":\"abcde\"}");
+            return response;
+        });
+
+        String basic = "Basic " + Base64.getEncoder().encodeToString("alice:synthetic-password".getBytes(UTF_8));
+        // Scenario 1: 4 cells busy (4 running / 4 workers = 1.0), 1 cell idle (0 / 4 = 0.0).
+        // With decay between arrivals, every single arrival picks the idle cell (0% miss rate).
+        for (String name : names) {
+            int running = name.equals("cell-3") ? 0 : 4;
+            when(routingManager.getClusterStats(name)).thenReturn(Optional.of(ClusterStats.builder(name)
+                    .trinoStatus(TrinoStatus.HEALTHY)
+                    .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(running), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
+                    .build()));
+        }
+        for (int i = 0; i < 50; i++) {
+            clockNanos.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(60));
+            RoutingTargetResponse res = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+            assertThat(res.routingDestination().clusterHost()).isEqualTo("http://cell-3.example.test");
+            service.completeRequest(res.modifiedRequest());
+        }
+
+        // Scenario 2: All 5 cells idle (0 / 4 workers). A concurrent burst of 20 queries at the same instant
+        // spreads evenly (exactly 4 queries per cell, zero herding).
+        clockNanos.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(120));
+        for (String name : names) {
+            when(routingManager.getClusterStats(name)).thenReturn(Optional.of(ClusterStats.builder(name)
+                    .trinoStatus(TrinoStatus.HEALTHY)
+                    .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(0), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
+                    .build()));
+        }
+        Map<String, Integer> burst = new HashMap<>();
+        for (int i = 0; i < 20; i++) {
+            RoutingTargetResponse res = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+            burst.merge(res.routingDestination().clusterHost(), 1, Integer::sum);
+            service.completeRequest(res.modifiedRequest());
+        }
+        assertThat(burst.values()).containsExactlyInAnyOrder(4, 4, 4, 4, 4);
+
+        // Scenario 3: Asymmetric worker counts (cell-1 has 8 workers, cell-2 has 4 workers, cells 3-5 unhealthy).
+        // Under a burst of 12 queries, cell-1 (8w) absorbs 8 and cell-2 (4w) absorbs 4.
+        clockNanos.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(120));
+        when(routingManager.getBackEndHealth("cell-3")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        when(routingManager.getBackEndHealth("cell-4")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        when(routingManager.getBackEndHealth("cell-5")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        when(routingManager.getClusterStats("cell-1")).thenReturn(Optional.of(ClusterStats.builder("cell-1")
+                .trinoStatus(TrinoStatus.HEALTHY)
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(0), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
+                .build()));
+        when(routingManager.getClusterStats("cell-2")).thenReturn(Optional.of(ClusterStats.builder("cell-2")
+                .trinoStatus(TrinoStatus.HEALTHY)
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(0), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
+                .build()));
+        Map<String, Integer> weighted = new HashMap<>();
+        for (int i = 0; i < 12; i++) {
+            RoutingTargetResponse res = service.resolve(request("POST", "/v1/statement", Map.of("Authorization", List.of(basic))));
+            weighted.merge(res.routingDestination().clusterHost(), 1, Integer::sum);
+            service.completeRequest(res.modifiedRequest());
+        }
+        assertThat(weighted.get("http://cell-1.example.test")).isEqualTo(8);
+        assertThat(weighted.get("http://cell-2.example.test")).isEqualTo(4);
     }
 
     @Test

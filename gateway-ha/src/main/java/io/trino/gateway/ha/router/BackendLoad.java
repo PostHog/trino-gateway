@@ -21,13 +21,16 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
 /**
- * Load of one coordinator: {@code queued + running * (1 + memoryPressure)}.
+ * Load of one coordinator: {@code (queued + running * (1 + memoryPressure)) / workers}.
  * <p>
  * {@code memoryPressure} is {@code reserved / max} query memory, clipped to {@code [0, 1]}. Running
  * queries always count at full weight, because CPU-bound queries reserve little memory. Memory pressure
  * adds up to one more unit per running query. When the memory statistics are not known, the pressure
- * is {@code 0}, so the load is {@code queued + running}. When {@link ClusterStats#externalLoad()} is present, only its values are
- * used, and unknown query counts give {@link Double#POSITIVE_INFINITY}.
+ * is {@code 0}, so the raw load is {@code queued + running}. When a positive worker count is known
+ * (from {@link ExternalLoad#workerCount()} or {@link ClusterStats#numWorkerNodes()}), the raw load is
+ * divided by the worker count so wider cells proportionally absorb more work; otherwise it falls back
+ * to the unnormalized load. When {@link ClusterStats#externalLoad()} is present, only its query and
+ * memory values are used, and unknown query counts give {@link Double#POSITIVE_INFINITY}.
  */
 public final class BackendLoad
 {
@@ -54,6 +57,22 @@ public final class BackendLoad
         return OptionalDouble.of(Math.min(1, Math.max(0, pressure)));
     }
 
+    /**
+     * Returns the known worker count for the backend, or a non-positive value when unknown.
+     */
+    public static int workerCount(ClusterStats stats)
+    {
+        if (stats.externalLoad().isPresent()) {
+            return stats.externalLoad().orElseThrow().workerCount().orElse(stats.numWorkerNodes());
+        }
+        return stats.numWorkerNodes();
+    }
+
+    public static int workerCount(Optional<ClusterStats> stats)
+    {
+        return stats.map(BackendLoad::workerCount).orElse(0);
+    }
+
     public static double load(ClusterStats stats)
     {
         int queued = stats.queuedQueryCount();
@@ -67,7 +86,12 @@ public final class BackendLoad
             queued = external.queuedQueryCount().orElseThrow();
             running = external.runningQueryCount().orElseThrow();
         }
-        return Math.max(0, queued) + Math.max(0, running) * (1 + memoryPressure(stats).orElse(0));
+        double rawLoad = Math.max(0, queued) + Math.max(0, running) * (1 + memoryPressure(stats).orElse(0));
+        int workers = workerCount(stats);
+        if (workers > 0) {
+            return rawLoad / workers;
+        }
+        return rawLoad;
     }
 
     /**

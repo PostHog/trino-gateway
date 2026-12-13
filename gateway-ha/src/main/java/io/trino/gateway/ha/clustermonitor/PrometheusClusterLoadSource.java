@@ -82,6 +82,7 @@ public class PrometheusClusterLoadSource
     private final String runningQueriesQuery;
     private final Optional<String> reservedMemoryQuery;
     private final Optional<String> maxMemoryQuery;
+    private final Optional<String> workerCountQuery;
     private final Duration timeout;
     private final AtomicLong lastWarnNanos = new AtomicLong(System.nanoTime() - WARN_INTERVAL_NANOS);
 
@@ -102,6 +103,7 @@ public class PrometheusClusterLoadSource
         runningQueriesQuery = nullToEmpty(configuration.getLoadRunningQueriesQuery());
         reservedMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadReservedMemoryQuery())).filter(query -> !query.isEmpty());
         maxMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadMaxMemoryQuery())).filter(query -> !query.isEmpty());
+        workerCountQuery = Optional.of(nullToEmpty(configuration.getLoadWorkerCountQuery())).filter(query -> !query.isEmpty());
         if (url.isEmpty()) {
             timeout = null;
             queryUri = Optional.empty();
@@ -142,23 +144,26 @@ public class PrometheusClusterLoadSource
             Map<String, Double> runningValues;
             Optional<Map<String, Double>> reservedValues;
             Optional<Map<String, Double>> maxValues;
+            Optional<Map<String, Double>> workerValues;
             try {
                 HttpResponseFuture<StringResponse> queued = send(queuedQueriesQuery, sent);
                 HttpResponseFuture<StringResponse> running = send(runningQueriesQuery, sent);
                 Optional<HttpResponseFuture<StringResponse>> reserved = reservedMemoryQuery.map(query -> send(query, sent));
                 Optional<HttpResponseFuture<StringResponse>> max = maxMemoryQuery.map(query -> send(query, sent));
+                Optional<HttpResponseFuture<StringResponse>> workers = workerCountQuery.map(query -> send(query, sent));
                 long deadline = System.nanoTime() + timeout.roundTo(TimeUnit.NANOSECONDS);
                 queuedValues = await(queued, deadline, "queued queries");
                 runningValues = await(running, deadline, "running queries");
                 reservedValues = reserved.map(future -> await(future, deadline, "reserved memory"));
                 maxValues = max.map(future -> await(future, deadline, "maximum memory"));
+                workerValues = workers.map(future -> await(future, deadline, "worker count"));
             }
             finally {
                 sent.forEach(future -> future.cancel(true));
             }
             List<ClusterStats> enriched = new ArrayList<>(stats.size());
             for (ClusterStats clusterStats : stats) {
-                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues));
+                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues, workerValues));
             }
             // A query that returned no usable series has already logged its own reason.
             if (!queuedValues.isEmpty() && !runningValues.isEmpty() && !enriched.isEmpty()
@@ -189,7 +194,8 @@ public class PrometheusClusterLoadSource
             Map<String, Double> queued,
             Map<String, Double> running,
             Optional<Map<String, Double>> reserved,
-            Optional<Map<String, Double>> max)
+            Optional<Map<String, Double>> max,
+            Optional<Map<String, Double>> workers)
     {
         String backend = stats.clusterId();
         Double queuedValue = queued.get(backend);
@@ -198,11 +204,13 @@ public class PrometheusClusterLoadSource
         Double reservedValue = reserved.map(values -> values.get(backend)).orElse(null);
         Double maxValue = max.map(values -> values.get(backend)).orElse(null);
         boolean memoryKnown = reservedValue != null && maxValue != null;
+        Double workerValue = workers.map(values -> values.get(backend)).orElse(null);
         ExternalLoad load = new ExternalLoad(
                 countsKnown ? OptionalInt.of(toCount(queuedValue)) : OptionalInt.empty(),
                 countsKnown ? OptionalInt.of(toCount(runningValue)) : OptionalInt.empty(),
                 memoryKnown ? OptionalLong.of(toBytes(reservedValue)) : OptionalLong.empty(),
-                memoryKnown ? OptionalLong.of(toBytes(maxValue)) : OptionalLong.empty());
+                memoryKnown ? OptionalLong.of(toBytes(maxValue)) : OptionalLong.empty(),
+                workerValue != null ? OptionalInt.of(toCount(workerValue)) : OptionalInt.empty());
         return stats.toBuilder().externalLoad(Optional.of(load)).build();
     }
 

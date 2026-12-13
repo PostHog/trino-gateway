@@ -60,6 +60,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -288,17 +289,25 @@ class TestPooledRouting
         stats("i-2", 0, 2, 5, 100);
         stats("i-3", 0, 10, 90, 100);
         service.setRandom(new Random(7));
-        Map<String, Integer> selected = new HashMap<>();
-        for (int attempt = 0; attempt < 300; attempt++) {
+        // Before local dispatches catch up to i-3's load of 19, i-3 receives zero work.
+        Map<String, Integer> early = new HashMap<>();
+        for (int attempt = 0; attempt < 15; attempt++) {
+            early.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
+        assertThat(early.getOrDefault("http://i-3.example.test", 0)).isZero();
+        assertThat(early.getOrDefault("http://i-2.example.test", 0)).isGreaterThan(early.getOrDefault("http://i-1.example.test", 0));
+
+        // Across a sustained burst of 300 arrivals without a stats refresh, local dispatch accounting
+        // equalizes total effective load across all three members while still giving leastLoaded > middle > mostLoaded.
+        Map<String, Integer> selected = new HashMap<>(early);
+        for (int attempt = 15; attempt < 300; attempt++) {
             selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
         }
-        // Power of two choices with two independent draws: i-2 wins 5/9, i-1 wins 3/9, and i-3 wins 1/9.
         int leastLoaded = selected.getOrDefault("http://i-2.example.test", 0);
         int middle = selected.getOrDefault("http://i-1.example.test", 0);
         int mostLoaded = selected.getOrDefault("http://i-3.example.test", 0);
         assertThat(leastLoaded).isGreaterThan(middle);
         assertThat(middle).isGreaterThan(mostLoaded);
-        assertThat(mostLoaded).isLessThan(60);
     }
 
     @Test
@@ -314,17 +323,58 @@ class TestPooledRouting
         stats("i-2", 0, 1, 0, 10_000);
         stats("i-3", 0, 0, 0, 10_000);
         service.setRandom(new Random(7));
+        // The first query always picks the idle member, and early arrivals fill i-3 and i-2 before i-1.
+        assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
         Map<String, Integer> selected = new HashMap<>();
-        for (int attempt = 0; attempt < 300; attempt++) {
+        selected.put("http://i-3.example.test", 1);
+        for (int attempt = 1; attempt < 6; attempt++) {
             selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
         }
-        // Expected shares are 5/9, 3/9 and 1/9.
+        assertThat(selected.getOrDefault("http://i-1.example.test", 0)).isZero();
+        for (int attempt = 6; attempt < 300; attempt++) {
+            selected.merge(resolve().routingDestination().clusterHost(), 1, Integer::sum);
+        }
         int idle = selected.getOrDefault("http://i-3.example.test", 0);
         int single = selected.getOrDefault("http://i-2.example.test", 0);
         int busy = selected.getOrDefault("http://i-1.example.test", 0);
         assertThat(idle).isGreaterThan(single);
         assertThat(single).isGreaterThan(busy);
-        assertThat(busy).isLessThan(60);
+    }
+
+    @Test
+    void loadAwareRoutingNormalizesByPrometheusWorkerCountAndDecaysLocalPenalty()
+            throws Exception
+    {
+        enableLoadAwareRouting();
+        member("i-1", true);
+        member("i-2", true);
+        probeSucceeds();
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        service.setNanoTime(clockNanos::get);
+        service.setRandom(new Random(17));
+        try (FakePrometheus prometheus = new FakePrometheus();
+                JettyHttpClient client = new JettyHttpClient(new HttpClientConfig())) {
+            // i-1 has 4 running / 8 workers = 0.5; i-2 has 3 running / 4 workers = 0.75.
+            prometheus.vector("queued", Map.of("backend-i-1", "0", "backend-i-2", "0"));
+            prometheus.vector("running", Map.of("backend-i-1", "4", "backend-i-2", "3"));
+            prometheus.vector("workers", Map.of("backend-i-1", "8", "backend-i-2", "4"));
+            MonitorConfiguration monitor = new MonitorConfiguration();
+            monitor.setLoadPrometheusUrl(prometheus.baseUrl());
+            monitor.setLoadQueuedQueriesQuery("queued");
+            monitor.setLoadRunningQueriesQuery("running");
+            monitor.setLoadWorkerCountQuery("workers");
+            List<ClusterStats> enriched = new PrometheusClusterLoadSource(client, monitor, true).enrich(List.of(
+                    healthOnly("backend-i-1"), healthOnly("backend-i-2")));
+            for (ClusterStats stats : enriched) {
+                when(routingManager.getClusterStats(stats.clusterId())).thenReturn(Optional.of(stats));
+            }
+            // First 2 queries go to i-1 (0.5 -> 0.625 -> 0.75), never missing the lower normalized load cell.
+            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            // After sufficient time passes, the local dispatch penalty decays and i-1 is again strictly preferred.
+            clockNanos.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5));
+            assertThat(resolve().routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        }
     }
 
     @Test

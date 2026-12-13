@@ -56,6 +56,8 @@ public class MonitorConfiguration
 
     private String loadMaxMemoryQuery = "";
 
+    private String loadWorkerCountQuery = "";
+
     private Duration loadQueryTimeout = new Duration(5, SECONDS);
 
     // Require 1 node for health by default. This configuration only applies to the ClusterStatsMetricsMonitor
@@ -233,6 +235,16 @@ public class MonitorConfiguration
     public void setLoadMaxMemoryQuery(String loadMaxMemoryQuery)
     {
         this.loadMaxMemoryQuery = loadMaxMemoryQuery;
+    }
+
+    public String getLoadWorkerCountQuery()
+    {
+        return loadWorkerCountQuery;
+    }
+
+    public void setLoadWorkerCountQuery(String loadWorkerCountQuery)
+    {
+        this.loadWorkerCountQuery = loadWorkerCountQuery;
     }
 
     public Duration getLoadQueryTimeout()

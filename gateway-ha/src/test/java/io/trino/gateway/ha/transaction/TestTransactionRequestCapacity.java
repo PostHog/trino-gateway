@@ -35,19 +35,58 @@ class TestTransactionRequestCapacity
     {
         TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
         config.setMaxInFlightRequests(1);
+        config.setMaxInFlightContinuations(1);
         config.setCompletionThreads(1);
         TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
-        try (TransactionRequestCapacity.Lease ignored = capacity.acquire()) {
-            assertRejectionCode(capacity, "CAPACITY_EXHAUSTED");
+        try (TransactionRequestCapacity.Lease ignoredSubmission = capacity.acquireSubmission();
+                TransactionRequestCapacity.Lease ignoredContinuation = capacity.acquireContinuation()) {
+            assertRejectionCode(capacity::acquireSubmission, "CAPACITY_EXHAUSTED");
+            assertRejectionCode(capacity::acquireContinuation, "CAPACITY_EXHAUSTED");
             capacity.shutdown();
-            assertRejectionCode(capacity, "GATEWAY_STOPPING");
+            assertRejectionCode(capacity::acquireSubmission, "GATEWAY_STOPPING");
+            assertRejectionCode(capacity::acquireContinuation, "GATEWAY_STOPPING");
         }
-        assertRejectionCode(capacity, "GATEWAY_STOPPING");
+        assertRejectionCode(capacity::acquireSubmission, "GATEWAY_STOPPING");
+        assertRejectionCode(capacity::acquireContinuation, "GATEWAY_STOPPING");
     }
 
-    private static void assertRejectionCode(TransactionRequestCapacity capacity, String code)
+    @Test
+    void submissionExhaustionDoesNotBlockContinuationsAndViceVersa()
     {
-        assertThatThrownBy(capacity::acquire).isInstanceOfSatisfying(
+        TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+        config.setMaxInFlightRequests(2);
+        config.setMaxInFlightContinuations(3);
+        config.setCompletionThreads(2);
+        TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
+        try (TransactionRequestCapacity.Lease sub1 = capacity.acquireSubmission();
+                TransactionRequestCapacity.Lease sub2 = capacity.acquireSubmission()) {
+            assertRejectionCode(capacity::acquireSubmission, "CAPACITY_EXHAUSTED");
+            // Continuations still acquire up to their dedicated limit while submissions are saturated.
+            try (TransactionRequestCapacity.Lease cont1 = capacity.acquireContinuation();
+                    TransactionRequestCapacity.Lease cont2 = capacity.acquireContinuation();
+                    TransactionRequestCapacity.Lease cont3 = capacity.acquireContinuation()) {
+                assertRejectionCode(capacity::acquireContinuation, "CAPACITY_EXHAUSTED");
+            }
+            // Released continuations are immediately reusable while submissions remain full.
+            try (TransactionRequestCapacity.Lease cont4 = capacity.acquireContinuation()) {
+                assertRejectionCode(capacity::acquireSubmission, "CAPACITY_EXHAUSTED");
+            }
+        }
+        // Exhausting continuations does not block submissions either.
+        try (TransactionRequestCapacity.Lease cont1 = capacity.acquireContinuation();
+                TransactionRequestCapacity.Lease cont2 = capacity.acquireContinuation();
+                TransactionRequestCapacity.Lease cont3 = capacity.acquireContinuation()) {
+            assertRejectionCode(capacity::acquireContinuation, "CAPACITY_EXHAUSTED");
+            try (TransactionRequestCapacity.Lease sub = capacity.acquireSubmission()) {
+                assertThat(sub.isDispatched()).isFalse();
+            }
+        }
+        capacity.shutdown();
+    }
+
+    private static void assertRejectionCode(Runnable action, String code)
+    {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(
                 WebApplicationException.class,
                 failure -> {
                     assertThat(failure.getResponse().getStatus()).isEqualTo(503);
@@ -61,7 +100,11 @@ class TestTransactionRequestCapacity
     void completionWorkersAndWaitingBodiesRemainBoundedDuringShutdown()
             throws Exception
     {
-        TransactionRequestCapacity capacity = new TransactionRequestCapacity(new TransactionAwarenessConfiguration());
+        TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+        config.setMaxInFlightRequests(4);
+        config.setMaxInFlightContinuations(12);
+        config.setCompletionThreads(4);
+        TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
         List<TransactionRequestCapacity.Lease> leases = new ArrayList<>();
         CountDownLatch running = new CountDownLatch(4);
         CountDownLatch release = new CountDownLatch(1);
@@ -69,11 +112,16 @@ class TestTransactionRequestCapacity
         AtomicInteger active = new AtomicInteger();
         AtomicInteger peak = new AtomicInteger();
         try {
-            for (int index = 0; index < 16; index++) {
-                leases.add(capacity.acquire());
+            for (int index = 0; index < 4; index++) {
+                leases.add(capacity.acquireSubmission());
+            }
+            for (int index = 0; index < 12; index++) {
+                leases.add(capacity.acquireContinuation());
             }
             capacity.shutdown();
-            assertOverloaded(capacity);
+            assertOverloaded(capacity::acquireSubmission);
+            assertOverloaded(capacity::acquireContinuation);
+            // Submitting all combined submission + continuation completions never overflows the queue.
             for (TransactionRequestCapacity.Lease lease : leases) {
                 capacity.completions().execute(() -> {
                     peak.accumulateAndGet(active.incrementAndGet(), Math::max);
@@ -101,7 +149,35 @@ class TestTransactionRequestCapacity
         }
         assertThat(finished.await(5, SECONDS)).isTrue();
         assertThat(peak.get()).isEqualTo(4);
-        assertOverloaded(capacity);
+        assertOverloaded(capacity::acquireSubmission);
+        assertOverloaded(capacity::acquireContinuation);
+    }
+
+    @Test
+    void shutdownWaitsForBothSubmissionAndContinuationPoolsToDrain()
+            throws Exception
+    {
+        TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+        config.setMaxInFlightRequests(1);
+        config.setMaxInFlightContinuations(1);
+        config.setCompletionThreads(1);
+        TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
+        TransactionRequestCapacity.Lease submission = capacity.acquireSubmission();
+        TransactionRequestCapacity.Lease continuation = capacity.acquireContinuation();
+        capacity.shutdown();
+
+        // Releasing only the submission permit must NOT shut down the completion executor while
+        // the continuation permit is still active.
+        submission.close();
+        CountDownLatch continuationCompleted = new CountDownLatch(1);
+        capacity.completions().execute(() -> {
+            continuation.close();
+            continuationCompleted.countDown();
+        });
+        assertThat(continuationCompleted.await(5, SECONDS)).isTrue();
+        // Once both pools have drained, the completion executor shuts down and rejects further work.
+        assertThatThrownBy(() -> capacity.completions().execute(() -> {}))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
     }
 
     @Test
@@ -109,15 +185,22 @@ class TestTransactionRequestCapacity
     {
         TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
         config.setMaxInFlightRequests(1);
+        config.setMaxInFlightContinuations(1);
         config.setCompletionThreads(1);
         TransactionRequestCapacity capacity = new TransactionRequestCapacity(config);
-        TransactionRequestCapacity.Lease first = capacity.acquire();
+        TransactionRequestCapacity.Lease first = capacity.acquireSubmission();
         first.close();
         first.close();
-        try (TransactionRequestCapacity.Lease second = capacity.acquire()) {
-            assertOverloaded(capacity);
+        try (TransactionRequestCapacity.Lease second = capacity.acquireSubmission()) {
+            assertOverloaded(capacity::acquireSubmission);
             second.dispatch();
             assertThatThrownBy(second::dispatch).isInstanceOf(IllegalStateException.class);
+        }
+        TransactionRequestCapacity.Lease firstContinuation = capacity.acquireContinuation();
+        firstContinuation.close();
+        firstContinuation.close();
+        try (TransactionRequestCapacity.Lease secondContinuation = capacity.acquireContinuation()) {
+            assertOverloaded(capacity::acquireContinuation);
         }
         capacity.shutdown();
     }
@@ -127,7 +210,7 @@ class TestTransactionRequestCapacity
             throws Exception
     {
         TransactionRequestCapacity capacity = new TransactionRequestCapacity(new TransactionAwarenessConfiguration(), new Duration(5, MILLISECONDS));
-        try (TransactionRequestCapacity.Lease lease = capacity.acquire()) {
+        try (TransactionRequestCapacity.Lease lease = capacity.acquireSubmission()) {
             MILLISECONDS.sleep(20);
             assertThatThrownBy(lease::dispatch).isInstanceOfSatisfying(
                     WebApplicationException.class,
@@ -137,9 +220,9 @@ class TestTransactionRequestCapacity
         capacity.shutdown();
     }
 
-    private static void assertOverloaded(TransactionRequestCapacity capacity)
+    private static void assertOverloaded(Runnable action)
     {
-        assertThatThrownBy(capacity::acquire).isInstanceOfSatisfying(
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(
                 WebApplicationException.class,
                 failure -> assertThat(failure.getResponse().getStatus()).isEqualTo(503));
     }

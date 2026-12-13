@@ -86,6 +86,8 @@ class TestTransactionAwarenessConfiguration
         config.setAdminToken("synthetic-admin-token-for-tests-only");
         DataStoreConfiguration database = database("jdbc:postgresql://localhost/test");
         assertThat(config.getMaxInFlightRequests()).isEqualTo(16);
+        assertThat(config.getMaxInFlightContinuations()).isNull();
+        assertThat(config.effectiveMaxInFlightContinuations()).isEqualTo(64);
         assertThat(config.getCompletionThreads()).isEqualTo(4);
         assertThat(config.getRequestTimeoutMillis()).isEqualTo(120000);
         assertThat(config.getProcessInfoTimeoutMillis()).isEqualTo(5000);
@@ -96,7 +98,15 @@ class TestTransactionAwarenessConfiguration
             assertThatThrownBy(() -> config.validate(database)).isInstanceOf(IllegalArgumentException.class);
         }
         config.setMaxInFlightRequests(16);
-        for (int value : new int[] {0, -1, 17}) {
+        for (int value : new int[] {0, -1, 40001}) {
+            config.setMaxInFlightContinuations(value);
+            assertThatThrownBy(() -> config.validate(database)).isInstanceOf(IllegalArgumentException.class);
+        }
+        config.setMaxInFlightContinuations(128);
+        assertThat(config.effectiveMaxInFlightContinuations()).isEqualTo(128);
+        config.validate(database);
+        config.setMaxInFlightContinuations(null);
+        for (int value : new int[] {0, -1, 81}) {
             config.setCompletionThreads(value);
             assertThatThrownBy(() -> config.validate(database)).isInstanceOf(IllegalArgumentException.class);
         }

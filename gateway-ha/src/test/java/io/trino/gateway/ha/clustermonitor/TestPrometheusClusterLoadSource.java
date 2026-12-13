@@ -265,6 +265,53 @@ final class TestPrometheusClusterLoadSource
         assertThat(prometheus.requestCount()).isZero();
     }
 
+    @Test
+    void enrichesWorkerCountWhenConfiguredAndNormalizesBackendLoad()
+    {
+        prometheus.vector("queued", Map.of("wide", "0", "narrow", "0"));
+        prometheus.vector("running", Map.of("wide", "4", "narrow", "3"));
+        prometheus.vector("workers", Map.of("wide", "8", "narrow", "4"));
+        MonitorConfiguration configuration = configuration(false);
+        configuration.setLoadWorkerCountQuery("workers");
+
+        List<ClusterStats> stats = source(configuration).enrich(List.of(
+                health("wide", TrinoStatus.HEALTHY),
+                health("narrow", TrinoStatus.HEALTHY)));
+
+        assertThat(prometheus.requestCount()).isEqualTo(3);
+        ClusterStats wide = stats.get(0);
+        ClusterStats narrow = stats.get(1);
+        assertThat(wide.externalLoad().orElseThrow().workerCount()).isEqualTo(OptionalInt.of(8));
+        assertThat(narrow.externalLoad().orElseThrow().workerCount()).isEqualTo(OptionalInt.of(4));
+        // 4 / 8 = 0.5 beats 3 / 4 = 0.75.
+        assertThat(BackendLoad.load(wide)).isEqualTo(0.5);
+        assertThat(BackendLoad.load(narrow)).isEqualTo(0.75);
+        assertThat(BackendLoad.load(wide)).isLessThan(BackendLoad.load(narrow));
+    }
+
+    @Test
+    void failedOrMissingWorkerCountQueryDegradesToUnnormalizedLoadWithoutInvalidatingCounts()
+    {
+        prometheus.vector("queued", Map.of("b1", "1", "b2", "2"));
+        prometheus.vector("running", Map.of("b1", "4", "b2", "2"));
+        prometheus.vector("workers", Map.of("b1", "5"));
+        MonitorConfiguration configuration = configuration(false);
+        configuration.setLoadWorkerCountQuery("workers");
+
+        List<ClusterStats> partial = source(configuration).enrich(List.of(
+                health("b1", TrinoStatus.HEALTHY),
+                health("b2", TrinoStatus.HEALTHY)));
+        assertThat(partial.get(0).externalLoad().orElseThrow().workerCount()).isEqualTo(OptionalInt.of(5));
+        assertThat(BackendLoad.load(partial.get(0))).isEqualTo(1.0);
+        assertThat(partial.get(1).externalLoad().orElseThrow().workerCount()).isEmpty();
+        assertThat(BackendLoad.load(partial.get(1))).isEqualTo(4.0);
+
+        prometheus.respond("workers", () -> new MockResponse().setResponseCode(500));
+        ClusterStats failed = source(configuration).enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
+        assertThat(failed.externalLoad().orElseThrow().workerCount()).isEmpty();
+        assertThat(BackendLoad.load(failed)).isEqualTo(5.0);
+    }
+
     private static void assertUnknownLoad(List<ClusterStats> stats)
     {
         ClusterStats only = stats.getFirst();

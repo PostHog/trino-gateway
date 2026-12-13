@@ -22,11 +22,16 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class TransactionAwarenessConfiguration
 {
+    public static final int MAX_IN_FLIGHT_REQUESTS = 10000;
+    public static final int MAX_IN_FLIGHT_CONTINUATIONS = 40000;
+    private static final int DEFAULT_CONTINUATION_MULTIPLIER = 4;
+
     private boolean enabled;
     private String identityKey;
     private String adminToken;
     private int terminalRetentionSeconds = 120;
     private int maxInFlightRequests = 16;
+    private Integer maxInFlightContinuations;
     private int completionThreads = 4;
     private int requestTimeoutMillis = 120000;
     private int processInfoTimeoutMillis = 5000;
@@ -57,6 +62,29 @@ public class TransactionAwarenessConfiguration
     public void setMaxInFlightRequests(int maxInFlightRequests)
     {
         this.maxInFlightRequests = maxInFlightRequests;
+    }
+
+    public Integer getMaxInFlightContinuations()
+    {
+        return maxInFlightContinuations;
+    }
+
+    public void setMaxInFlightContinuations(Integer maxInFlightContinuations)
+    {
+        this.maxInFlightContinuations = maxInFlightContinuations;
+    }
+
+    /**
+     * Effective concurrency cap for query continuation requests ({@code GET}/{@code HEAD}/{@code DELETE}).
+     * Defaults to {@code maxInFlightRequests * 4} (capped at {@link #MAX_IN_FLIGHT_CONTINUATIONS}) when
+     * unset so in-flight status polls and cancellations are not starved by bursts of new submissions.
+     */
+    public int effectiveMaxInFlightContinuations()
+    {
+        if (maxInFlightContinuations != null) {
+            return maxInFlightContinuations;
+        }
+        return (int) Math.min(MAX_IN_FLIGHT_CONTINUATIONS, Math.max(1L, (long) maxInFlightRequests * DEFAULT_CONTINUATION_MULTIPLIER));
     }
 
     public int getCompletionThreads()
@@ -221,8 +249,15 @@ public class TransactionAwarenessConfiguration
                 || ledgerRetentionBatchPauseMillis < 0 || ledgerRetentionBatchPauseMillis > 60000) {
             throw new IllegalArgumentException("Ledger retention needs 0 to 3650 days, a batch size of 1 to 500 and a pause of at most 60000 ms");
         }
-        if (maxInFlightRequests < 1 || maxInFlightRequests > 10000 || completionThreads < 1 || completionThreads > maxInFlightRequests) {
-            throw new IllegalArgumentException("Completion threads must be between 1 and maxInFlightRequests, which must not exceed 10000");
+        if (maxInFlightRequests < 1 || maxInFlightRequests > MAX_IN_FLIGHT_REQUESTS) {
+            throw new IllegalArgumentException("maxInFlightRequests must be between 1 and " + MAX_IN_FLIGHT_REQUESTS);
+        }
+        if (maxInFlightContinuations != null && (maxInFlightContinuations < 1 || maxInFlightContinuations > MAX_IN_FLIGHT_CONTINUATIONS)) {
+            throw new IllegalArgumentException("maxInFlightContinuations must be between 1 and " + MAX_IN_FLIGHT_CONTINUATIONS);
+        }
+        int totalInFlight = maxInFlightRequests + effectiveMaxInFlightContinuations();
+        if (completionThreads < 1 || completionThreads > totalInFlight) {
+            throw new IllegalArgumentException("Completion threads must be between 1 and maxInFlightRequests + maxInFlightContinuations");
         }
         if (requestTimeoutMillis < 1 || requestTimeoutMillis > 3600000 || processInfoTimeoutMillis < 1 || processInfoTimeoutMillis > requestTimeoutMillis || completionTimeoutMillis < 1 || completionTimeoutMillis > 60000) {
             throw new IllegalArgumentException("Request, process probe, and completion timeouts must have bounded positive values");

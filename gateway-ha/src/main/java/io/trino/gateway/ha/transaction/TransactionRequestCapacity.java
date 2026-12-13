@@ -31,9 +31,17 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 final class TransactionRequestCapacity
 {
-    private final int limit;
+    enum RequestClass
+    {
+        SUBMISSION,
+        CONTINUATION,
+    }
+
+    private final int submissionLimit;
+    private final int continuationLimit;
     private final long requestNanos;
-    private final Semaphore permits;
+    private final Semaphore submissionPermits;
+    private final Semaphore continuationPermits;
     private final ThreadPoolExecutor completions;
     private final AtomicBoolean stopping = new AtomicBoolean();
 
@@ -44,40 +52,70 @@ final class TransactionRequestCapacity
 
     TransactionRequestCapacity(TransactionAwarenessConfiguration config, Duration routingTimeout)
     {
-        limit = config.getMaxInFlightRequests();
+        submissionLimit = config.getMaxInFlightRequests();
+        continuationLimit = config.effectiveMaxInFlightContinuations();
         requestNanos = MILLISECONDS.toNanos(Math.max(1, Math.min(config.getRequestTimeoutMillis(), routingTimeout.toMillis())));
-        permits = new Semaphore(limit);
+        submissionPermits = new Semaphore(submissionLimit);
+        continuationPermits = new Semaphore(continuationLimit);
         completions = new ThreadPoolExecutor(
                 config.getCompletionThreads(),
                 config.getCompletionThreads(),
                 0,
                 MILLISECONDS,
-                new ArrayBlockingQueue<>(limit),
+                new ArrayBlockingQueue<>(Math.addExact(submissionLimit, continuationLimit)),
                 daemonThreadsNamed("transaction-completion-%s"));
     }
 
-    Lease acquire()
+    Lease acquireSubmission()
     {
-        if (stopping.get()) {
-            throw unavailable(true);
-        }
-        if (!permits.tryAcquire()) {
-            throw unavailable(stopping.get());
-        }
-        if (stopping.get()) {
-            release();
-            throw unavailable(true);
-        }
-        return new Lease(System.nanoTime() + requestNanos);
+        return acquire(RequestClass.SUBMISSION);
     }
 
-    private static WebApplicationException unavailable(boolean stopping)
+    Lease acquireContinuation()
     {
+        return acquire(RequestClass.CONTINUATION);
+    }
+
+    Lease acquire(RequestClass requestClass)
+    {
+        if (stopping.get()) {
+            throw unavailable(true, requestClass);
+        }
+        Semaphore permits = permitsFor(requestClass);
+        if (!permits.tryAcquire()) {
+            throw unavailable(stopping.get(), requestClass);
+        }
+        if (stopping.get()) {
+            release(requestClass);
+            throw unavailable(true, requestClass);
+        }
+        return new Lease(requestClass, System.nanoTime() + requestNanos);
+    }
+
+    private Semaphore permitsFor(RequestClass requestClass)
+    {
+        return switch (requestClass) {
+            case SUBMISSION -> submissionPermits;
+            case CONTINUATION -> continuationPermits;
+        };
+    }
+
+    private static WebApplicationException unavailable(boolean stopping, RequestClass requestClass)
+    {
+        String entity;
+        if (stopping) {
+            entity = "Gateway is shutting down; no backend request was dispatched";
+        }
+        else if (requestClass == RequestClass.SUBMISSION) {
+            entity = "Transaction-aware submission capacity is unavailable; no backend request was dispatched";
+        }
+        else {
+            entity = "Transaction-aware continuation capacity is unavailable; no backend request was dispatched";
+        }
         return new WebApplicationException(Response.status(503).header("Retry-After", "1")
                 .header("X-Trino-Gateway-Error", stopping ? "GATEWAY_STOPPING" : "CAPACITY_EXHAUSTED")
                 .type("text/plain")
-                .entity(stopping ? "Gateway is shutting down; no backend request was dispatched" :
-                        "Transaction-aware request capacity is unavailable; no backend request was dispatched").build());
+                .entity(entity).build());
     }
 
     Executor completions()
@@ -91,15 +129,17 @@ final class TransactionRequestCapacity
         stopWhenDrained();
     }
 
-    private void release()
+    private void release(RequestClass requestClass)
     {
-        permits.release();
+        permitsFor(requestClass).release();
         stopWhenDrained();
     }
 
     private void stopWhenDrained()
     {
-        if (stopping.get() && permits.availablePermits() == limit) {
+        if (stopping.get()
+                && submissionPermits.availablePermits() == submissionLimit
+                && continuationPermits.availablePermits() == continuationLimit) {
             completions.shutdown();
         }
     }
@@ -107,13 +147,15 @@ final class TransactionRequestCapacity
     final class Lease
             implements AutoCloseable
     {
+        private final RequestClass requestClass;
         private final long deadlineNanos;
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicBoolean dispatched = new AtomicBoolean();
         private final AtomicBoolean completionManaged = new AtomicBoolean();
 
-        private Lease(long deadlineNanos)
+        private Lease(RequestClass requestClass, long deadlineNanos)
         {
+            this.requestClass = requestClass;
             this.deadlineNanos = deadlineNanos;
         }
 
@@ -158,7 +200,7 @@ final class TransactionRequestCapacity
         public void close()
         {
             if (closed.compareAndSet(false, true)) {
-                release();
+                release(requestClass);
             }
         }
     }

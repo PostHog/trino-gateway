@@ -26,6 +26,7 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.StringResponseHandler.StringResponse;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.gateway.ha.clustermonitor.ClusterStats;
 import io.trino.gateway.ha.clustermonitor.ForMonitor;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
@@ -69,10 +70,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -87,6 +90,7 @@ import static io.trino.gateway.ha.transaction.TransactionIdentity.error;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 @Singleton
@@ -117,8 +121,10 @@ public class TransactionAwarenessService
     private final PoolStore pools;
     private final PoolLifecycleConfiguration poolConfig;
     private final boolean loadAwarePooledRouting;
+    private final RecentDispatches recentDispatches;
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
     private volatile Random random;
+    private volatile LongSupplier nanoTime = System::nanoTime;
     private final ScheduledExecutorService maintenance;
     private final ScheduledExecutorService retention;
     private final RetentionScan queryRetention = new RetentionScan();
@@ -145,6 +151,11 @@ public class TransactionAwarenessService
         pools = new PoolStore(jdbi);
         poolConfig = config.getPool();
         loadAwarePooledRouting = configuration.getRouting().isLoadAwarePooledRoutingEnabled();
+        Duration taskDelay = configuration.getMonitor() != null && configuration.getMonitor().getTaskDelay() != null
+                ? configuration.getMonitor().getTaskDelay()
+                : new Duration(5, SECONDS);
+        long decayTauNanos = Math.max(SECONDS.toNanos(1), Math.min(taskDelay.roundTo(NANOSECONDS), SECONDS.toNanos(15)));
+        recentDispatches = new RecentDispatches(decayTauNanos);
         identity = config.isEnabled() ? new TransactionIdentity(config.getIdentityKey()) : null;
         this.backendManager = backendManager;
         this.httpClient = httpClient;
@@ -302,7 +313,7 @@ public class TransactionAwarenessService
         if (!submission && !continuation) {
             return resolveAuxiliary(request, group, pinnedBackend);
         }
-        TransactionRequestCapacity.Lease lease = capacity.acquire();
+        TransactionRequestCapacity.Lease lease = submission ? capacity.acquireSubmission() : capacity.acquireContinuation();
         request.setAttribute(CAPACITY_ATTRIBUTE, lease);
         try {
             return guarded(() -> withDeadline(lease.deadlineNanos(), true, () -> {
@@ -451,35 +462,23 @@ public class TransactionAwarenessService
             eligible.sort(Comparator.comparing(candidate -> cachedHealth(candidate.backendName()) ? 0 : 1));
             return eligible;
         }
-        // Advisory only. Read health and load once per candidate, so that a concurrent stats update
-        // cannot make the comparator inconsistent.
+        // Advisory only. Read health and effective load once per candidate at a single timestamp so
+        // concurrent stats updates or time progression cannot make the comparator inconsistent.
+        // Eligible candidates were already shuffled above, so ties in (health, effectiveLoad) break
+        // randomly while Java's stable sort preserves unbiased tie ordering.
+        //
+        // Normalized least-loaded across all healthy cells eliminates P2C's idle-cell miss rate. The
+        // per-backend exponentially decaying local dispatch penalty (scaled by worker count) spreads
+        // bursts between monitor refreshes so concurrent submissions never herd onto one cell.
         Map<PoolStore.Candidate, Integer> health = new HashMap<>();
         Map<PoolStore.Candidate, Double> load = new HashMap<>();
+        long nowNanos = nanoTime.getAsLong();
         for (PoolStore.Candidate candidate : eligible) {
-            health.put(candidate, cachedHealth(candidate.backendName()) ? 0 : 1);
-            load.put(candidate, cachedLoad(candidate.backendName()));
+            String backendName = candidate.backendName();
+            health.put(candidate, cachedHealth(backendName) ? 0 : 1);
+            load.put(candidate, effectiveLoad(backendName, nowNanos));
         }
-        // Power of two choices: the first candidate is the lower-load one of two random draws from the best
-        // health tier. Load data can be older than one refresh, and all gateway replicas see the same data.
-        // Strict lowest-load order would send all new work to the same member until the next refresh. The
-        // draws are independent (with replacement), so a tier of two members also spreads work. Unknown
-        // load is the highest load: it loses each comparison, and wins only when both draws select members
-        // with unknown load. Excluding such members would herd onto the members that report. The fallback
-        // candidates follow in health and load order.
-        int bestHealth = eligible.stream().mapToInt(health::get).min().orElse(0);
-        List<PoolStore.Candidate> tier = eligible.stream()
-                .filter(candidate -> health.get(candidate) == bestHealth)
-                .toList();
-        List<PoolStore.Candidate> pool = tier;
         eligible.sort(Comparator.<PoolStore.Candidate>comparingInt(health::get).thenComparingDouble(load::get));
-        if (pool.size() > 1) {
-            Random generator = random();
-            PoolStore.Candidate firstDraw = pool.get(generator.nextInt(pool.size()));
-            PoolStore.Candidate secondDraw = pool.get(generator.nextInt(pool.size()));
-            PoolStore.Candidate first = load.get(secondDraw) < load.get(firstDraw) ? secondDraw : firstDraw;
-            eligible.remove(first);
-            eligible.addFirst(first);
-        }
         return eligible;
     }
 
@@ -530,7 +529,11 @@ public class TransactionAwarenessService
             attempts++;
             lease.remaining();
             try {
-                return store.admitPooledMember(group, candidate.backendName(), owner, gate);
+                Admission admission = store.admitPooledMember(group, candidate.backendName(), owner, gate);
+                if (loadAwarePooledRouting) {
+                    recentDispatches.record(admission.backend().name(), nanoTime.getAsLong());
+                }
+                return admission;
             }
             catch (StoreException rejection) {
                 if (rejection.code() == TransactionStore.ErrorCode.TENANT_NOT_ADMITTED) {
@@ -564,6 +567,12 @@ public class TransactionAwarenessService
         this.random = requireNonNull(random, "random is null");
     }
 
+    @VisibleForTesting
+    void setNanoTime(LongSupplier nanoTime)
+    {
+        this.nanoTime = requireNonNull(nanoTime, "nanoTime is null");
+    }
+
     private Random random()
     {
         Random seeded = random;
@@ -573,16 +582,78 @@ public class TransactionAwarenessService
     /**
      * Advisory: unknown statistics, or a failure to read them, give the highest load.
      */
-    private double cachedLoad(String backendName)
+    private double effectiveLoad(String backendName, long nowNanos)
+    {
+        Optional<ClusterStats> stats = cachedStats(backendName);
+        double baseLoad = BackendLoad.load(stats);
+        if (!Double.isFinite(baseLoad)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double local = recentDispatches.decayedCount(backendName, nowNanos);
+        if (local == 0.0) {
+            return baseLoad;
+        }
+        int workers = BackendLoad.workerCount(stats);
+        return baseLoad + local / Math.max(1, workers);
+    }
+
+    private Optional<ClusterStats> cachedStats(String backendName)
     {
         if (routingManager == null) {
-            return BackendLoad.load(Optional.empty());
+            return Optional.empty();
         }
         try {
-            return BackendLoad.load(routingManager.getClusterStats(backendName));
+            Optional<ClusterStats> stats = routingManager.getClusterStats(backendName);
+            return stats == null ? Optional.empty() : stats;
         }
         catch (RuntimeException e) {
-            return BackendLoad.load(Optional.empty());
+            return Optional.empty();
+        }
+    }
+
+    static final class RecentDispatches
+    {
+        private static final double EPSILON = 1e-6;
+        private static final int PRUNE_THRESHOLD = 64;
+        private final long decayTauNanos;
+        private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+
+        private record Entry(double count, long updatedNanos) {}
+
+        RecentDispatches(long decayTauNanos)
+        {
+            this.decayTauNanos = Math.max(1L, decayTauNanos);
+        }
+
+        void record(String backendName, long nowNanos)
+        {
+            entries.compute(backendName, (_, entry) -> new Entry((entry == null ? 0.0 : decay(entry, nowNanos)) + 1.0, nowNanos));
+            if (entries.size() > PRUNE_THRESHOLD) {
+                entries.entrySet().removeIf(item -> decay(item.getValue(), nowNanos) < EPSILON);
+            }
+        }
+
+        double decayedCount(String backendName, long nowNanos)
+        {
+            Entry entry = entries.get(backendName);
+            if (entry == null) {
+                return 0.0;
+            }
+            double decayed = decay(entry, nowNanos);
+            if (decayed < EPSILON) {
+                entries.remove(backendName, entry);
+                return 0.0;
+            }
+            return decayed;
+        }
+
+        private double decay(Entry entry, long nowNanos)
+        {
+            long elapsed = Math.max(0L, nowNanos - entry.updatedNanos());
+            if (elapsed == 0L) {
+                return entry.count();
+            }
+            return entry.count() * Math.exp(-(double) elapsed / decayTauNanos);
         }
     }
 

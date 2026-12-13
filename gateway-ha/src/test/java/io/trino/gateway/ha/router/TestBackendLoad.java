@@ -164,6 +164,55 @@ final class TestBackendLoad
         assertThat(names).containsExactly("c", "a", "b");
     }
 
+    @Test
+    void workerCountNormalizesExternalLoad()
+    {
+        // Wider cell (4 running / 8 workers = 0.5) beats narrower cell (3 running / 4 workers = 0.75).
+        ClusterStats wide = ClusterStats.builder("wide")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
+                .build();
+        ClusterStats narrow = ClusterStats.builder("narrow")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(3), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(4))))
+                .build();
+        assertThat(BackendLoad.workerCount(wide)).isEqualTo(8);
+        assertThat(BackendLoad.workerCount(narrow)).isEqualTo(4);
+        assertThat(BackendLoad.load(wide)).isCloseTo(0.5, within(1e-9));
+        assertThat(BackendLoad.load(narrow)).isCloseTo(0.75, within(1e-9));
+        assertThat(BackendLoad.load(wide)).isLessThan(BackendLoad.load(narrow));
+    }
+
+    @Test
+    void workerCountFallsBackCleanlyWhenUnsetOrZero()
+    {
+        // Monitor worker count normalizes when external worker count is absent.
+        ClusterStats monitorWorkers = stats("a", 2, 4, 0, 100).toBuilder().numWorkerNodes(4).build();
+        assertThat(BackendLoad.load(monitorWorkers)).isCloseTo(1.5, within(1e-9));
+
+        // External worker count overrides monitor worker count when present.
+        ClusterStats externalOverrides = monitorWorkers.toBuilder()
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
+                .build();
+        assertThat(BackendLoad.load(externalOverrides)).isCloseTo(0.5, within(1e-9));
+
+        // External load without worker count falls back to monitor numWorkerNodes.
+        ClusterStats externalFallback = monitorWorkers.toBuilder()
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(0), OptionalInt.of(4), OptionalLong.empty(), OptionalLong.empty())))
+                .build();
+        assertThat(BackendLoad.load(externalFallback)).isCloseTo(1.0, within(1e-9));
+
+        // Zero workers never divides by zero; falls back to unnormalized raw load.
+        ClusterStats zeroWorkers = ClusterStats.builder("zero")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.of(1), OptionalInt.of(3), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(0))))
+                .build();
+        assertThat(BackendLoad.load(zeroWorkers)).isEqualTo(4.0);
+
+        // Unknown query counts remain infinite even when worker count is known.
+        ClusterStats unknownCounts = ClusterStats.builder("unknown")
+                .externalLoad(Optional.of(new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.of(8))))
+                .build();
+        assertThat(BackendLoad.load(unknownCounts)).isInfinite();
+    }
+
     private static ClusterStats stats(String name, int queued, int running, long reserved, long max)
     {
         return ClusterStats.builder(name)
