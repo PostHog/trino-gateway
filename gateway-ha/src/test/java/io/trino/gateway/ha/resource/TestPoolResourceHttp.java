@@ -57,6 +57,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.NOOP;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -83,7 +86,7 @@ class TestPoolResourceHttp
     private static final String POOL = "pool-http";
     private static final String BASE = "/gateway/v1/pools/" + POOL;
 
-    private final String schema = "pool_http_test_" + UUID.randomUUID().toString().replace("-", "");
+    private String databaseName;
     private Jdbi admin;
     private JdbcDatabaseContainer<?> container;
     private HttpServer coordinator;
@@ -92,7 +95,6 @@ class TestPoolResourceHttp
     private Injector injector;
     private URI gateway;
     private HttpClient client;
-    private boolean schemaCreated;
 
     @BeforeAll
     void startGateway()
@@ -113,8 +115,7 @@ class TestPoolResourceHttp
             password = System.getenv().getOrDefault("TX_STORE_TEST_PASSWORD", "");
         }
         admin = Jdbi.create(url, username, password);
-        admin.useHandle(handle -> handle.execute("CREATE SCHEMA " + schema));
-        schemaCreated = true;
+        databaseName = createIsolatedDatabase(admin, "pool_http_test");
 
         coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         coordinator.createContext("/v1/info", exchange -> {
@@ -149,7 +150,7 @@ class TestPoolResourceHttp
 
         HaGatewayConfiguration configuration = new HaGatewayConfiguration();
         DataStoreConfiguration database = new DataStoreConfiguration();
-        database.setJdbcUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+        database.setJdbcUrl(jdbcUrlForDatabase(url, databaseName));
         database.setUser(username);
         database.setPassword(password);
         database.setDriver("org.postgresql.Driver");
@@ -215,8 +216,8 @@ class TestPoolResourceHttp
             leadCoordinator.stop(0);
         }
         try {
-            if (schemaCreated) {
-                admin.useHandle(handle -> handle.execute("DROP SCHEMA " + schema + " CASCADE"));
+            if (databaseName != null) {
+                dropIsolatedDatabase(admin, databaseName);
             }
         }
         finally {

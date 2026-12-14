@@ -26,7 +26,12 @@ Verify these properties independently before a load comparison:
 ## Database and adapter tests
 
 Run the focused suite with a disposable real PostgreSQL database configured
-through `TX_STORE_TEST_JDBC_URL` and `TX_STORE_TEST_USERNAME`:
+through `TX_STORE_TEST_JDBC_URL` and `TX_STORE_TEST_USERNAME`. The supplied
+role must hold the `CREATEDB` privilege (in addition to connecting to the admin
+database in `TX_STORE_TEST_JDBC_URL`), because the Flyway-migrating fixtures
+create and drop an isolated per-test database (`CREATE DATABASE` / `DROP
+DATABASE ... WITH (FORCE)`) so parallel forks do not contend on database-wide
+migration locks or `CREATE INDEX CONCURRENTLY` snapshot waits:
 
 ```sh
 ./mvnw -B -ntp -pl gateway-ha -am test \

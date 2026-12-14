@@ -54,6 +54,9 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.NOOP;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.util.Objects.requireNonNull;
@@ -102,12 +105,11 @@ class TestTransactionBootstrap
     void productionModulesStartWithoutJustInTimeBindings(boolean enabled)
             throws Exception
     {
-        String schema = "transaction_bootstrap_" + UUID.randomUUID().toString().replace("-", "");
-        admin.useHandle(handle -> handle.execute("CREATE SCHEMA " + schema));
+        String databaseName = createIsolatedDatabase(admin, "transaction_bootstrap");
         try {
             HaGatewayConfiguration configuration = new HaGatewayConfiguration();
             DataStoreConfiguration database = new DataStoreConfiguration();
-            database.setJdbcUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+            database.setJdbcUrl(jdbcUrlForDatabase(url, databaseName));
             database.setUser(username);
             database.setPassword(password);
             database.setDriver("org.postgresql.Driver");
@@ -167,7 +169,7 @@ class TestTransactionBootstrap
             }
         }
         finally {
-            admin.useHandle(handle -> handle.execute("DROP SCHEMA " + schema + " CASCADE"));
+            dropIsolatedDatabase(admin, databaseName);
         }
     }
 

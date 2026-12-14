@@ -67,7 +67,7 @@ final class TestOIDC
 
     private static final String HYDRA_IMAGE = "oryd/hydra:v1.11.10";
     private static final String DSN = "postgres://hydra:mysecretpassword@hydra-db:5432/hydra?sslmode=disable";
-    private static final int ROUTER_PORT = 21001 + (int) (Math.random() * 1000);
+    private static final int ROUTER_PORT = HaGatewayTestUtils.findAvailablePort();
 
     @BeforeAll
     void setup()

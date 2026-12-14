@@ -63,6 +63,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.NOOP;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
@@ -102,7 +105,7 @@ class TestPooledTransportHttp
     private final java.util.concurrent.atomic.AtomicInteger submissions = new java.util.concurrent.atomic.AtomicInteger();
     private static final String TRANSACTION = "00000000-0000-0000-0000-000000000042";
 
-    private final String schema = "pool_transport_test_" + UUID.randomUUID().toString().replace("-", "");
+    private String databaseName;
     private final List<Exchange> exchanges = new CopyOnWriteArrayList<>();
     private Jdbi admin;
     private JdbcDatabaseContainer<?> container;
@@ -110,7 +113,6 @@ class TestPooledTransportHttp
     private HttpServer coordinator;
     private Injector injector;
     private URI gateway;
-    private boolean schemaCreated;
 
     private record Exchange(String method, String path, Map<String, List<String>> headers) {}
 
@@ -133,10 +135,9 @@ class TestPooledTransportHttp
             password = System.getenv().getOrDefault("TX_STORE_TEST_PASSWORD", "");
         }
         admin = Jdbi.create(url, username, password);
-        admin.useHandle(handle -> handle.execute("CREATE SCHEMA " + schema));
-        schemaCreated = true;
-        String schemaUrl = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
-        database = Jdbi.create(schemaUrl, username, password);
+        databaseName = createIsolatedDatabase(admin, "pool_transport_test");
+        String databaseUrl = jdbcUrlForDatabase(url, databaseName);
+        database = Jdbi.create(databaseUrl, username, password);
 
         coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         coordinator.createContext("/v1/info", exchange -> {
@@ -183,7 +184,7 @@ class TestPooledTransportHttp
         HaGatewayConfiguration configuration = new HaGatewayConfiguration();
         configuration.setIncludeClusterHostInResponse(true);
         DataStoreConfiguration dataStore = new DataStoreConfiguration();
-        dataStore.setJdbcUrl(schemaUrl);
+        dataStore.setJdbcUrl(databaseUrl);
         dataStore.setUser(username);
         dataStore.setPassword(password);
         dataStore.setDriver("org.postgresql.Driver");
@@ -288,8 +289,8 @@ class TestPooledTransportHttp
             coordinator.stop(0);
         }
         try {
-            if (schemaCreated) {
-                admin.useHandle(handle -> handle.execute("DROP SCHEMA " + schema + " CASCADE"));
+            if (databaseName != null) {
+                dropIsolatedDatabase(admin, databaseName);
             }
         }
         finally {

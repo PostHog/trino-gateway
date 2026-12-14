@@ -43,7 +43,7 @@ final class TestGatewayHaSingleBackend
 {
     private TrinoContainer trino;
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
-    int routerPort = 21001 + (int) (Math.random() * 1000);
+    int routerPort = HaGatewayTestUtils.findAvailablePort();
 
     @BeforeAll
     void setup()

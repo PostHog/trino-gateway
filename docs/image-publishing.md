@@ -3,19 +3,26 @@
 The `publish-ecr` job of the `ci` workflow publishes a multi-architecture
 image of `PostHog/trino-gateway` to the `trino-gateway` repository in the
 internal Amazon ECR registry. It runs only for a push to `main` (or a manual
-run of the workflow from `main`) and only after the `maven-build` and
-`transaction-tests` jobs of the same run passed. It does not publish to
-Docker Hub, GHCR, or any other registry.
+run of the workflow from `main`) and only after all four test jobs
+(`maven-build`, `trino-container-tests`, `oracle-mysql-tests`,
+`transaction-tests`) and both native image build jobs (`docker-build-amd64`,
+`docker-build-arm64`) of the same run passed. It does not publish to Docker
+Hub, GHCR, or any other registry.
 
-The job packages the `gateway-ha` jar that `maven-build` compiled and tested
-in the same run, handed over as a one-day workflow artifact, so nothing is
-compiled a second time and the job needs no Java. It runs the existing
-`docker/build.sh` image builder (with `TRINO_GATEWAY_JAR` pointing at that
-jar) and container smoke tests for `linux/amd64` and `linux/arm64`. The same cached
-build is exported as an OCI layout per architecture, `docker/oci-index.sh`
-assembles one annotated OCI index from them, and `crane push --index`
-publishes it. Pull requests do not build the container
-image; a broken Dockerfile surfaces on the merge to `main`.
+On `main` pushes (and `workflow_dispatch` runs from `main` or with
+`dry_run=true`), `maven-build` uploads the `gateway-ha` jar it compiled and
+tested as a one-day workflow artifact so nothing is compiled a second time.
+Two native builder jobs — `docker-build-amd64` (`ubuntu-latest`) and
+`docker-build-arm64` (`ubuntu-24.04-arm`) — download that jar and run
+`docker/build.sh -a <arch>` (with `TRINO_GATEWAY_JAR` pointing at that jar)
+to build, smoke-test, and export a per-architecture OCI layout without QEMU
+emulation or Java. Inspect `docker-build-amd64` and `docker-build-arm64` to
+diagnose Dockerfile or container smoke-test failures. Once all four test jobs
+and both native builds succeed, `publish-ecr` downloads both OCI layouts,
+runs `docker/oci-index.sh` to assemble one annotated multi-arch OCI index,
+and publishes it with `crane push --index`. Pull requests do not build the
+container image; a broken Dockerfile surfaces on the merge to `main` (or via
+a `workflow_dispatch` dry run).
 
 ## Registry access
 

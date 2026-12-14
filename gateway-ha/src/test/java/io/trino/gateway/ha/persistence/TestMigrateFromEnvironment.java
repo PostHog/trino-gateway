@@ -23,8 +23,10 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.util.Map;
-import java.util.UUID;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.persistence.MigrateFromEnvironment.dataStoreConfiguration;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -120,8 +122,7 @@ final class TestMigrateFromEnvironment
             password = System.getenv().getOrDefault("TX_STORE_TEST_PASSWORD", "");
         }
         Jdbi admin = Jdbi.create(url, username, password);
-        String database = "migrate_from_environment_" + UUID.randomUUID().toString().replace("-", "");
-        admin.useHandle(handle -> handle.execute("CREATE DATABASE " + database));
+        String database = createIsolatedDatabase(admin, "migrate_from_environment");
         try {
             URI server = URI.create(url.substring("jdbc:".length()));
             Map<String, String> environment = Map.of(
@@ -133,13 +134,13 @@ final class TestMigrateFromEnvironment
             // A second run, as on every later sync, finds nothing to do.
             FlywayMigration.migrate(dataStoreConfiguration(environment));
 
-            Jdbi migrated = Jdbi.create(url.replaceFirst("/[^/?]*(\\?|$)", "/" + database + "$1"), username, password);
+            Jdbi migrated = Jdbi.create(jdbcUrlForDatabase(url, database), username, password);
             assertThat(count(migrated, "SELECT count(*) FROM flyway_schema_history WHERE NOT success")).isZero();
             assertThat(count(migrated, "SELECT count(*) FROM gateway_backend")).isZero();
             assertThat(count(migrated, "SELECT count(*) FROM transaction_backend")).isZero();
         }
         finally {
-            admin.useHandle(handle -> handle.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)"));
+            dropIsolatedDatabase(admin, database);
             if (container != null) {
                 container.close();
             }

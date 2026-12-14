@@ -35,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static io.trino.gateway.ha.HaGatewayTestUtils.buildGatewayConfig;
+import static io.trino.gateway.ha.HaGatewayTestUtils.findAvailablePort;
 import static io.trino.gateway.ha.HaGatewayTestUtils.prepareMockBackend;
 import static io.trino.gateway.ha.HaGatewayTestUtils.setUpBackend;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
@@ -57,14 +58,13 @@ final class TestForwardedHeadersAsserted
     private final OkHttpClient httpClient = new OkHttpClient();
     private final MockWebServer backend = new MockWebServer();
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
-    private final int routerPort = 23001 + (int) (Math.random() * 1000);
-    private final int backendPort = 24001 + (int) (Math.random() * 1000);
+    private final int routerPort = findAvailablePort();
 
     @BeforeAll
     void setup()
             throws Exception
     {
-        prepareMockBackend(backend, backendPort, "default response");
+        int backendPort = prepareMockBackend(backend, "default response");
         backend.setDispatcher(new Dispatcher()
         {
             @Override

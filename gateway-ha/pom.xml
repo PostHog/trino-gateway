@@ -20,6 +20,7 @@
         <app.main.class>io.trino.gateway.ha.HaGatewayLauncher</app.main.class>
         <frontend.project.name>webapp</frontend.project.name>
         <frontend.pnpmRegistryURL>https://registry.npmmirror.com</frontend.pnpmRegistryURL>
+        <surefire.forkCount>1</surefire.forkCount>
 
         <!-- dependency versions -->
         <dep.bouncycastle.version>1.86</dep.bouncycastle.version>
@@ -513,6 +514,10 @@
                 <configuration>
                     <!-- This is needed because we call main() in test setups. Otherwise Guice singleton won't work. -->
                     <reuseForks>false</reuseForks>
+                    <forkCount>${surefire.forkCount}</forkCount>
+                    <environmentVariables>
+                        <SUREFIRE_FORK_NUMBER>fork-${surefire.forkNumber}</SUREFIRE_FORK_NUMBER>
+                    </environmentVariables>
                 </configuration>
             </plugin>
 
