@@ -52,6 +52,15 @@ class TestHaGatewayTestUtils
         assertThat(configuration.path("presetUsers").path("admin1").path("privileges").asText()).isEqualTo("FOO_BAR");
     }
 
+    @Test
+    void findAvailablePortReturnsValidEphemeralPorts()
+    {
+        int first = HaGatewayTestUtils.findAvailablePort();
+        int second = HaGatewayTestUtils.findAvailablePort();
+        assertThat(first).isBetween(1, 65535);
+        assertThat(second).isBetween(1, 65535);
+    }
+
     private static JsonNode configuration(String resource)
             throws Exception
     {

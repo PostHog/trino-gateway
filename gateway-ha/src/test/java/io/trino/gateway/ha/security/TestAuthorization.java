@@ -48,7 +48,7 @@ final class TestAuthorization
     private static final ObjectMapper objectMapper = new ObjectMapper();
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
 
-    int routerPort = 22000 + (int) (Math.random() * 1000);
+    int routerPort = HaGatewayTestUtils.findAvailablePort();
 
     @BeforeAll
     void setup()

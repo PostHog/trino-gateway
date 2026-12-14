@@ -35,6 +35,8 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -57,6 +59,17 @@ public class HaGatewayTestUtils
     private static final OkHttpClient httpClient = new OkHttpClient();
 
     private HaGatewayTestUtils() {}
+
+    public static int findAvailablePort()
+    {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            socket.setReuseAddress(true);
+            return socket.getLocalPort();
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Failed to allocate an ephemeral port", e);
+        }
+    }
 
     public static void prepareMockBackend(
             MockWebServer backend,
@@ -85,8 +98,8 @@ public class HaGatewayTestUtils
             throws Exception
     {
         Map<String, String> vars = ImmutableMap.<String, String>builder()
-                .put("APPLICATION_CONNECTOR_PORT", String.valueOf(30000 + (int) (Math.random() * 1000)))
-                .put("ADMIN_CONNECTOR_PORT", String.valueOf(31000 + (int) (Math.random() * 1000)))
+                .put("APPLICATION_CONNECTOR_PORT", String.valueOf(findAvailablePort()))
+                .put("ADMIN_CONNECTOR_PORT", String.valueOf(findAvailablePort()))
                 .put("RESOURCES_DIR", Path.of("src", "test", "resources").toAbsolutePath().toString())
                 .putAll(additionalVars)
                 .buildOrThrow();

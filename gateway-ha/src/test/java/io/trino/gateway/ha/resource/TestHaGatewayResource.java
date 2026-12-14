@@ -42,7 +42,7 @@ final class TestHaGatewayResource
 
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
     private final OkHttpClient httpClient = new OkHttpClient();
-    final int routerPort = 23001 + (int) (Math.random() * 1000);
+    final int routerPort = HaGatewayTestUtils.findAvailablePort();
 
     @BeforeAll
     void setup()

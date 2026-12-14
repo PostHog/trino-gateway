@@ -32,6 +32,7 @@ import java.util.Map;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.trino.gateway.ha.HaGatewayTestUtils.buildGatewayConfig;
+import static io.trino.gateway.ha.HaGatewayTestUtils.findAvailablePort;
 import static io.trino.gateway.ha.HaGatewayTestUtils.setUpBackend;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -42,7 +43,7 @@ import static org.testcontainers.utility.MountableFile.forClasspathResource;
 @TestInstance(PER_CLASS)
 final class TestProxyRequestHandlerQueryHistoryDisabled
 {
-    private final int routerPort = 22001 + (int) (Math.random() * 1000);
+    private final int routerPort = findAvailablePort();
     private final TrinoContainer trino;
     private final PostgreSQLContainer postgresql;
     private final Jdbi jdbi;

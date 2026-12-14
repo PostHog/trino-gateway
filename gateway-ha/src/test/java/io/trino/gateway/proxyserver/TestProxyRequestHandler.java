@@ -39,6 +39,7 @@ import static com.google.common.net.MediaType.JSON_UTF_8;
 import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
 import static io.trino.gateway.ha.HaGatewayTestUtils.buildGatewayConfig;
+import static io.trino.gateway.ha.HaGatewayTestUtils.findAvailablePort;
 import static io.trino.gateway.ha.HaGatewayTestUtils.prepareMockBackend;
 import static io.trino.gateway.ha.HaGatewayTestUtils.setUpBackend;
 import static io.trino.gateway.ha.handler.HttpUtils.V1_STATEMENT_PATH;
@@ -55,8 +56,8 @@ final class TestProxyRequestHandler
     private final MockWebServer mockTrinoServer = new MockWebServer();
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
 
-    private final int routerPort = 21001 + (int) (Math.random() * 1000);
-    private final int customBackendPort = 21000 + (int) (Math.random() * 1000);
+    private final int routerPort = findAvailablePort();
+    private final int customBackendPort = findAvailablePort();
 
     private static final String OK = "OK";
     private static final int NOT_FOUND = 404;

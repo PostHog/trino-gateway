@@ -73,8 +73,8 @@ final class TestGatewayHaMultipleBackend
     public static String oauthInitialResponse = "abc";
     public static String oauthCallbackResponse = "xyz";
 
-    final int routerPort = 20000 + (int) (Math.random() * 1000);
-    final int customBackendPort = 21000 + (int) (Math.random() * 1000);
+    final int routerPort = HaGatewayTestUtils.findAvailablePort();
+    final int customBackendPort = HaGatewayTestUtils.findAvailablePort();
 
     private final MockWebServer customBackend = new MockWebServer();
 

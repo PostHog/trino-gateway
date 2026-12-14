@@ -52,7 +52,7 @@ final class TestLoginTypeFallsBackToConfigured
     private static final ObjectMapper objectMapper = new ObjectMapper();
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
 
-    private final int routerPort = 27001 + (int) (Math.random() * 1000);
+    private final int routerPort = HaGatewayTestUtils.findAvailablePort();
 
     @BeforeAll
     void setup()
