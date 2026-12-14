@@ -17,7 +17,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -145,7 +145,7 @@ jobs:
           "-Dtest=${TRANSACTION_TESTS}"
       - name: Protocol and network fault fixture self-tests
         working-directory: testing/transaction-awareness
-        run: python3 -m unittest -v test_run_contracts test_fake_trino test_network_fault_proxy test_load_open_loop test_load_executor_setup test_load_client_cpu test_load_error_categories test_load_multiprocess test_load_aggregate test_database_metrics test_protocol_tls test_fault_recovery
+        run: python3 -m unittest -v test_run_contracts test_gateway_fixture test_fake_trino test_network_fault_proxy test_load_open_loop test_load_executor_setup test_load_client_cpu test_load_error_categories test_load_multiprocess test_load_aggregate test_database_metrics test_protocol_tls test_fault_recovery
       - name: Multi-process hostname pool HTTP contracts
         run: |
           $MAVEN -ntp -pl gateway-ha dependency:build-classpath -Dmdep.outputFile=/tmp/gateway-pool-classpath
@@ -155,6 +155,8 @@ jobs:
           cd testing/transaction-awareness
           python3 - <<'PY'
           import concurrent.futures
+          import os
+          import queue
           import subprocess
           import sys
           import threading
@@ -178,28 +180,43 @@ jobs:
           if not test_ids:
               raise SystemExit("No multi-process pool HTTP contract tests discovered")
 
-          print(f"Running {len(test_ids)} multi-process pool HTTP contract tests across 3 workers...", flush=True)
+          workers = 3
+          # Assign each concurrent worker an exclusive port block outside Linux's
+          # ephemeral range (32768-60999) so parallel initdb/pg_ctl/Gateway setups
+          # never compete for the same listen ports.
+          port_ranges = queue.Queue()
+          for slot in range(workers):
+              base = 24000 + slot * 1000
+              port_ranges.put(f"{base}:{base + 999}")
+
+          print(f"Running {len(test_ids)} multi-process pool HTTP contract tests across {workers} workers...", flush=True)
           print_lock = threading.Lock()
           started = time.monotonic()
 
           def run_one(test_id):
-              t0 = time.monotonic()
-              proc = subprocess.run(
-                  [sys.executable, "-m", "unittest", "-v", test_id],
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-              )
-              elapsed = time.monotonic() - t0
-              with print_lock:
-                  status = "PASS" if proc.returncode == 0 else f"FAIL (exit {proc.returncode})"
-                  print(f"=== [{status} in {elapsed:.1f}s] {test_id} ===", flush=True)
-                  if proc.stdout:
-                      print(proc.stdout.rstrip(), flush=True)
-              return test_id, proc.returncode
+              port_range = port_ranges.get()
+              try:
+                  env = dict(os.environ, GATEWAY_TEST_PORT_RANGE=port_range)
+                  t0 = time.monotonic()
+                  proc = subprocess.run(
+                      [sys.executable, "-m", "unittest", "-v", test_id],
+                      env=env,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                  )
+                  elapsed = time.monotonic() - t0
+                  with print_lock:
+                      status = "PASS" if proc.returncode == 0 else f"FAIL (exit {proc.returncode})"
+                      print(f"=== [{status} in {elapsed:.1f}s] {test_id} ===", flush=True)
+                      if proc.stdout:
+                          print(proc.stdout.rstrip(), flush=True)
+                  return test_id, proc.returncode
+              finally:
+                  port_ranges.put(port_range)
 
           failed = []
-          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
               for test_id, returncode in pool.map(run_one, test_ids):
                   if returncode != 0:
                       failed.append(test_id)

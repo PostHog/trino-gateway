@@ -515,6 +515,9 @@
                     <!-- This is needed because we call main() in test setups. Otherwise Guice singleton won't work. -->
                     <reuseForks>false</reuseForks>
                     <forkCount>${surefire.forkCount}</forkCount>
+                    <environmentVariables>
+                        <SUREFIRE_FORK_NUMBER>fork-${surefire.forkNumber}</SUREFIRE_FORK_NUMBER>
+                    </environmentVariables>
                 </configuration>
             </plugin>
 

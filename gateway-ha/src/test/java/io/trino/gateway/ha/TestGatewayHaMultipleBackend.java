@@ -73,8 +73,7 @@ final class TestGatewayHaMultipleBackend
     public static String oauthInitialResponse = "abc";
     public static String oauthCallbackResponse = "xyz";
 
-    final int routerPort = HaGatewayTestUtils.findAvailablePort();
-    final int customBackendPort = HaGatewayTestUtils.findAvailablePort();
+    int routerPort;
 
     private final MockWebServer customBackend = new MockWebServer();
 
@@ -95,7 +94,7 @@ final class TestGatewayHaMultipleBackend
         int backend1Port = adhocTrino.getMappedPort(8080);
         int backend2Port = scheduledTrino.getMappedPort(8080);
 
-        HaGatewayTestUtils.prepareMockBackend(customBackend, customBackendPort, "default custom response");
+        int customBackendPort = HaGatewayTestUtils.prepareMockBackend(customBackend, "default custom response");
         customBackend.setDispatcher(new Dispatcher()
         {
             @Override
@@ -118,6 +117,7 @@ final class TestGatewayHaMultipleBackend
             }
         });
 
+        routerPort = HaGatewayTestUtils.findAvailablePort();
         File testConfigFile =
                 HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "test-config-template.yml");
 

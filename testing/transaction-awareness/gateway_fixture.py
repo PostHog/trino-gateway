@@ -17,7 +17,46 @@ from fake_trino import make_server
 from protocol import request
 
 
+_PORT_LOCK = threading.Lock()
+_PORT_CURSOR = None
+
+
+def _port_range():
+    raw = os.environ.get("GATEWAY_TEST_PORT_RANGE")
+    if not raw:
+        return None
+    parts = raw.split(":", 1)
+    if len(parts) != 2:
+        raise ValueError(f"Invalid GATEWAY_TEST_PORT_RANGE: {raw!r}")
+    start, end = int(parts[0]), int(parts[1])
+    if start < 1024 or end > 65535 or start > end:
+        raise ValueError(f"Invalid GATEWAY_TEST_PORT_RANGE: {raw!r}")
+    return start, end
+
+
+def _is_bind_collision(text):
+    lowered = text.lower()
+    return "address already in use" in lowered or "could not bind" in lowered or "bindexception" in lowered
+
+
 def unused_port():
+    global _PORT_CURSOR
+    bounds = _port_range()
+    if bounds is not None:
+        start, end = bounds
+        span = end - start + 1
+        with _PORT_LOCK:
+            offset = 0 if _PORT_CURSOR is None else (_PORT_CURSOR - start) % span
+            for step in range(span):
+                candidate = start + ((offset + step) % span)
+                with socket.socket() as listener:
+                    try:
+                        listener.bind(("127.0.0.1", candidate))
+                    except OSError:
+                        continue
+                    _PORT_CURSOR = start + ((offset + step + 1) % span)
+                    return candidate
+        raise RuntimeError(f"No available port in GATEWAY_TEST_PORT_RANGE={start}:{end}")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
@@ -59,9 +98,20 @@ def local_gateways(form_auth=False, processes=None, server_config=None, pool=Non
     with tempfile.TemporaryDirectory(prefix="gateway-pool-contract-") as directory, contextlib.ExitStack() as cleanup:
         root = Path(directory)
         cleanup.callback(preserve_logs, root)
-        pg_port = unused_port()
         subprocess.run([str(pg_bin / "initdb"), "-D", str(root / "pg"), "-U", "gateway_test", "-A", "trust", "--no-locale"], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([str(pg_bin / "pg_ctl"), "-D", str(root / "pg"), "-l", str(root / "postgres.log"), "-o", f"-h 127.0.0.1 -p {pg_port} -k {directory}", "-w", "start"], check=True, stdout=subprocess.DEVNULL)
+        pg_log = root / "postgres.log"
+        pg_port = None
+        for attempt in range(3):
+            pg_port = unused_port()
+            result = subprocess.run(
+                [str(pg_bin / "pg_ctl"), "-D", str(root / "pg"), "-l", str(pg_log), "-o", f"-h 127.0.0.1 -p {pg_port} -k {directory}", "-w", "start"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if result.returncode == 0:
+                break
+            log_text = pg_log.read_text(errors="replace") if pg_log.exists() else ""
+            if attempt < 2 and _is_bind_collision(log_text + "\n" + (result.stderr or "")):
+                continue
+            raise subprocess.CalledProcessError(result.returncode, result.args, stderr=result.stderr)
         cleanup.callback(subprocess.run, [str(pg_bin / "pg_ctl"), "-D", str(root / "pg"), "-m", "fast", "-w", "stop"], check=True, stdout=subprocess.DEVNULL)
         if database is not None:
             database["psql"] = [str(pg_bin / "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
@@ -77,44 +127,59 @@ def local_gateways(form_auth=False, processes=None, server_config=None, pool=Non
             backends.append(backend)
         gateways = []
         for index in range(2):
-            port = unused_port()
-            endpoint = f"http://localhost:{port}"
-            gateways.append(endpoint)
-            config = {
-                "serverConfig": {"node.environment": "test", "node.bind-ip": "127.0.0.1",
-                                 "http-server.http.port": str(port), "http-server.process-forwarded": "ignore"},
-                "dataStore": {"jdbcUrl": f"jdbc:postgresql://127.0.0.1:{pg_port}/postgres", "user": "gateway_test", "password": "unused", "driver": "org.postgresql.Driver"},
-                "monitor": {"taskDelay": "1s"},
-                "routing": {"hostnameToPool": {"localhost": "cell"}},
-                "transactionAwareness": {"enabled": True, "identityKey": key, "adminToken": token, "terminalRetentionSeconds": 1, "pool": {"enabled": True}},
-            }
-            if pool is not None:
-                config["transactionAwareness"]["pool"] = pool
-            config["serverConfig"].update(server_config or {})
-            if form_auth:
-                auth = Path(__file__).resolve().parents[2] / "gateway-ha/src/test/resources/auth"
-                config.update({
-                    "presetUsers": {"rollout": {"password": token, "privileges": "API"}, "ordinary": {"password": token, "privileges": "USER"}, "fixture-admin": {"password": token, "privileges": "ADMIN_USER_API"}},
-                    "authentication": {"defaultType": "form", "form": {"selfSignKeyPair": {"privateKey": str(auth / "test_ec_private_key.pem"), "publicKey": str(auth / "test_ec_public_key.pem")}}},
-                    "authorization": {"admin": "(.*)ADMIN(.*)", "api": "(.*)API(.*)", "user": "(.*)USER(.*)"},
-                })
-            config_file = root / f"gateway-{index}.json"
-            config_file.write_text(json.dumps(config))
-            logfile = cleanup.enter_context((root / f"gateway-{index}.log").open("wb"))
-            process = subprocess.Popen([os.environ["GATEWAY_TEST_JAVA"], "-Xmx384m", "-cp", os.environ["GATEWAY_TEST_CLASSPATH"], "io.trino.gateway.ha.HaGatewayLauncher", str(config_file)], stdout=logfile, stderr=subprocess.STDOUT)
-            if processes is not None:
-                processes.append(process)
-            cleanup.callback(stop_process, process)
-            deadline = time.monotonic() + 60
-            while True:
-                if process.poll() is not None or time.monotonic() > deadline:
-                    raise AssertionError(f"Isolated Gateway replica {index} did not become ready; exit={process.poll()}")
-                try:
-                    if request(endpoint + "/trino-gateway/readyz", timeout=1).status == 200:
+            endpoint = None
+            for attempt in range(3):
+                port = unused_port()
+                candidate_endpoint = f"http://localhost:{port}"
+                config = {
+                    "serverConfig": {"node.environment": "test", "node.bind-ip": "127.0.0.1",
+                                     "http-server.http.port": str(port), "http-server.process-forwarded": "ignore"},
+                    "dataStore": {"jdbcUrl": f"jdbc:postgresql://127.0.0.1:{pg_port}/postgres", "user": "gateway_test", "password": "unused", "driver": "org.postgresql.Driver"},
+                    "monitor": {"taskDelay": "1s"},
+                    "routing": {"hostnameToPool": {"localhost": "cell"}},
+                    "transactionAwareness": {"enabled": True, "identityKey": key, "adminToken": token, "terminalRetentionSeconds": 1, "pool": {"enabled": True}},
+                }
+                if pool is not None:
+                    config["transactionAwareness"]["pool"] = pool
+                config["serverConfig"].update(server_config or {})
+                if form_auth:
+                    auth = Path(__file__).resolve().parents[2] / "gateway-ha/src/test/resources/auth"
+                    config.update({
+                        "presetUsers": {"rollout": {"password": token, "privileges": "API"}, "ordinary": {"password": token, "privileges": "USER"}, "fixture-admin": {"password": token, "privileges": "ADMIN_USER_API"}},
+                        "authentication": {"defaultType": "form", "form": {"selfSignKeyPair": {"privateKey": str(auth / "test_ec_private_key.pem"), "publicKey": str(auth / "test_ec_public_key.pem")}}},
+                        "authorization": {"admin": "(.*)ADMIN(.*)", "api": "(.*)API(.*)", "user": "(.*)USER(.*)"},
+                    })
+                config_file = root / f"gateway-{index}.json"
+                config_file.write_text(json.dumps(config))
+                log_path = root / f"gateway-{index}.log"
+                logfile = log_path.open("wb")
+                process = subprocess.Popen([os.environ["GATEWAY_TEST_JAVA"], "-Xmx384m", "-cp", os.environ["GATEWAY_TEST_CLASSPATH"], "io.trino.gateway.ha.HaGatewayLauncher", str(config_file)], stdout=logfile, stderr=subprocess.STDOUT)
+                ready = False
+                deadline = time.monotonic() + 60
+                while True:
+                    if process.poll() is not None or time.monotonic() > deadline:
                         break
-                except (OSError, TimeoutError):
-                    pass
-                time.sleep(0.1)
+                    try:
+                        if request(candidate_endpoint + "/trino-gateway/readyz", timeout=1).status == 200:
+                            ready = True
+                            break
+                    except (OSError, TimeoutError):
+                        pass
+                    time.sleep(0.1)
+                if ready:
+                    cleanup.enter_context(logfile)
+                    if processes is not None:
+                        processes.append(process)
+                    cleanup.callback(stop_process, process)
+                    endpoint = candidate_endpoint
+                    gateways.append(endpoint)
+                    break
+                stop_process(process)
+                logfile.close()
+                log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+                if attempt < 2 and _is_bind_collision(log_text):
+                    continue
+                raise AssertionError(f"Isolated Gateway replica {index} did not become ready; exit={process.poll()}")
             if index == 0:
                 for backend in backends:
                     url = f"http://127.0.0.1:{backend.server_port}"

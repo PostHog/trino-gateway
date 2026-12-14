@@ -44,6 +44,9 @@ import java.util.Map;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.net.HttpHeaders.CONTENT_ENCODING;
@@ -59,6 +62,13 @@ public class HaGatewayTestUtils
     private static final Logger log = Logger.get(HaGatewayTestUtils.class);
     private static final OkHttpClient httpClient = new OkHttpClient();
     private static final long CREATE_DATABASE_LOCK_KEY = 7272728L;
+    private static final int PORT_RANGE_START = 20000;
+    private static final int PORTS_PER_FORK = 1000;
+    private static final int MAX_FORK_PARTITIONS = 12;
+    private static final AtomicInteger PORT_CURSOR = new AtomicInteger();
+    private static final Pattern POSTGRES_HOST_JDBC_URL = Pattern.compile("^(jdbc:postgresql://[^/?]+/)([^/?]*)(\\?.*)?$");
+    private static final Pattern POSTGRES_SHORT_JDBC_URL = Pattern.compile("^(jdbc:postgresql:)([^/?][^/?]*)(\\?.*)?$");
+    private static final Pattern POSTGRES_DEFAULT_DB_JDBC_URL = Pattern.compile("^(jdbc:postgresql:)/(\\?.*)?$");
 
     private HaGatewayTestUtils() {}
 
@@ -87,31 +97,81 @@ public class HaGatewayTestUtils
 
     public static String jdbcUrlForDatabase(String jdbcUrl, String databaseName)
     {
-        return jdbcUrl.replaceFirst("/[^/?]*(\\?|$)", "/" + databaseName + "$1");
+        requireNonNull(jdbcUrl, "jdbcUrl is null");
+        requireNonNull(databaseName, "databaseName is null");
+        Matcher hostMatcher = POSTGRES_HOST_JDBC_URL.matcher(jdbcUrl);
+        if (hostMatcher.matches()) {
+            String query = hostMatcher.group(3) == null ? "" : hostMatcher.group(3);
+            return hostMatcher.group(1) + databaseName + query;
+        }
+        Matcher shortMatcher = POSTGRES_SHORT_JDBC_URL.matcher(jdbcUrl);
+        if (shortMatcher.matches()) {
+            String query = shortMatcher.group(3) == null ? "" : shortMatcher.group(3);
+            return shortMatcher.group(1) + databaseName + query;
+        }
+        Matcher defaultDbMatcher = POSTGRES_DEFAULT_DB_JDBC_URL.matcher(jdbcUrl);
+        if (defaultDbMatcher.matches()) {
+            String query = defaultDbMatcher.group(2) == null ? "" : defaultDbMatcher.group(2);
+            return defaultDbMatcher.group(1) + databaseName + query;
+        }
+        throw new IllegalArgumentException("Unsupported PostgreSQL JDBC URL format: " + jdbcUrl);
     }
 
     public static int findAvailablePort()
     {
+        // Partition ports outside the OS ephemeral range (32768-60999 on Linux, 49152-65535 on macOS)
+        // by Surefire fork number so parallel test JVMs cannot collide even when containers start
+        // between port selection and HaGatewayLauncher binding.
+        int partition = forkPartition(System.getenv("SUREFIRE_FORK_NUMBER"));
+        int base = PORT_RANGE_START + partition * PORTS_PER_FORK;
+        for (int attempt = 0; attempt < PORTS_PER_FORK; attempt++) {
+            int candidate = base + Math.floorMod(PORT_CURSOR.getAndIncrement(), PORTS_PER_FORK);
+            try (ServerSocket socket = new ServerSocket(candidate)) {
+                socket.setReuseAddress(true);
+                return socket.getLocalPort();
+            }
+            catch (IOException _) {
+                // Port is occupied on this host; advance to the next slot in this fork's block.
+            }
+        }
         try (ServerSocket socket = new ServerSocket(0)) {
             socket.setReuseAddress(true);
             return socket.getLocalPort();
         }
         catch (IOException e) {
-            throw new UncheckedIOException("Failed to allocate an ephemeral port", e);
+            throw new UncheckedIOException("Failed to allocate an available port", e);
         }
     }
 
-    public static void prepareMockBackend(
-            MockWebServer backend,
-            int customBackendPort,
-            String expectedResponse)
+    static int forkPartition(String forkNumberProperty)
+    {
+        if (forkNumberProperty != null && !forkNumberProperty.isBlank()) {
+            String normalized = forkNumberProperty.trim();
+            if (normalized.startsWith("fork-")) {
+                normalized = normalized.substring("fork-".length());
+            }
+            try {
+                int forkNumber = Integer.parseInt(normalized);
+                if (forkNumber >= 1) {
+                    return Math.floorMod(forkNumber - 1, MAX_FORK_PARTITIONS);
+                }
+            }
+            catch (NumberFormatException _) {
+                // Fall back to PID-based partitioning when invoked outside Surefire.
+            }
+        }
+        return Math.floorMod(ProcessHandle.current().pid(), MAX_FORK_PARTITIONS);
+    }
+
+    public static int prepareMockBackend(MockWebServer backend, String expectedResponse)
             throws IOException
     {
-        backend.start(customBackendPort);
+        backend.start(0);
         backend.enqueue(new MockResponse()
                 .setBody(expectedResponse)
                 .addHeader(CONTENT_ENCODING, PLAIN_TEXT_UTF_8)
                 .setResponseCode(200));
+        return backend.getPort();
     }
 
     public static File buildGatewayConfig(PostgreSQLContainer postgreSqlContainer, int routerPort, String configFile)

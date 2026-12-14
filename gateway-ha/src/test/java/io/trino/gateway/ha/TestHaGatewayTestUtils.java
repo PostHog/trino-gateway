@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestHaGatewayTestUtils
 {
@@ -53,21 +54,45 @@ class TestHaGatewayTestUtils
     }
 
     @Test
-    void findAvailablePortReturnsValidEphemeralPorts()
+    void findAvailablePortReturnsDistinctPortsInForkPartition()
     {
+        String forkNumber = System.getenv("SUREFIRE_FORK_NUMBER");
+        if (forkNumber != null) {
+            assertThat(forkNumber).matches("fork-[1-9]\\d*");
+        }
         int first = HaGatewayTestUtils.findAvailablePort();
         int second = HaGatewayTestUtils.findAvailablePort();
-        assertThat(first).isBetween(1, 65535);
-        assertThat(second).isBetween(1, 65535);
+        assertThat(first).isBetween(20000, 31999);
+        assertThat(second).isBetween(20000, 31999);
+        assertThat(second).isNotEqualTo(first);
+        assertThat(HaGatewayTestUtils.forkPartition("fork-1")).isEqualTo(0);
+        assertThat(HaGatewayTestUtils.forkPartition("fork-2")).isEqualTo(1);
+        assertThat(HaGatewayTestUtils.forkPartition("4")).isEqualTo(3);
     }
 
     @Test
-    void jdbcUrlForDatabaseReplacesDatabaseSegmentWithAndWithoutQueryParameters()
+    void jdbcUrlForDatabaseHandlesHostShortAndInvalidFormats()
     {
         assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://127.0.0.1:5432/postgres", "isolated_db"))
                 .isEqualTo("jdbc:postgresql://127.0.0.1:5432/isolated_db");
         assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://localhost:55000/test?loggerLevel=OFF", "isolated_db"))
                 .isEqualTo("jdbc:postgresql://localhost:55000/isolated_db?loggerLevel=OFF");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://[::1]:5432/postgres?sslmode=disable", "isolated_db"))
+                .isEqualTo("jdbc:postgresql://[::1]:5432/isolated_db?sslmode=disable");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql:test_db", "isolated_db"))
+                .isEqualTo("jdbc:postgresql:isolated_db");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql:test_db?sslmode=disable", "isolated_db"))
+                .isEqualTo("jdbc:postgresql:isolated_db?sslmode=disable");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql:/", "isolated_db"))
+                .isEqualTo("jdbc:postgresql:isolated_db");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql:/?sslmode=disable", "isolated_db"))
+                .isEqualTo("jdbc:postgresql:isolated_db?sslmode=disable");
+        assertThatThrownBy(() -> HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://127.0.0.1:5432", "isolated_db"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql:", "isolated_db"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:mysql://127.0.0.1:3306/db", "isolated_db"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static JsonNode configuration(String resource)

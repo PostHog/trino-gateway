@@ -57,7 +57,6 @@ final class TestProxyRequestHandler
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
 
     private final int routerPort = findAvailablePort();
-    private final int customBackendPort = findAvailablePort();
 
     private static final String OK = "OK";
     private static final int NOT_FOUND = 404;
@@ -71,7 +70,7 @@ final class TestProxyRequestHandler
     void setup()
             throws Exception
     {
-        prepareMockBackend(mockTrinoServer, customBackendPort, "default custom response");
+        int customBackendPort = prepareMockBackend(mockTrinoServer, "default custom response");
         mockTrinoServer.setDispatcher(new Dispatcher()
         {
             @Override

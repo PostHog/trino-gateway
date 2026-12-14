@@ -59,13 +59,12 @@ final class TestForwardedHeadersAsserted
     private final MockWebServer backend = new MockWebServer();
     private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
     private final int routerPort = findAvailablePort();
-    private final int backendPort = findAvailablePort();
 
     @BeforeAll
     void setup()
             throws Exception
     {
-        prepareMockBackend(backend, backendPort, "default response");
+        int backendPort = prepareMockBackend(backend, "default response");
         backend.setDispatcher(new Dispatcher()
         {
             @Override
