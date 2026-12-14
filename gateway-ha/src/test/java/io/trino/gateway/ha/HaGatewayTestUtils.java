@@ -28,6 +28,7 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import org.jdbi.v3.core.Jdbi;
 import org.testcontainers.oracle.OracleContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
@@ -57,8 +58,37 @@ public class HaGatewayTestUtils
 {
     private static final Logger log = Logger.get(HaGatewayTestUtils.class);
     private static final OkHttpClient httpClient = new OkHttpClient();
+    private static final long CREATE_DATABASE_LOCK_KEY = 7272728L;
 
     private HaGatewayTestUtils() {}
+
+    public static String createIsolatedDatabase(Jdbi admin, String prefix)
+    {
+        String databaseName = prefix + "_" + UUID.randomUUID().toString().replace("-", "");
+        // PostgreSQL CREATE DATABASE copies template1, which rejects concurrent callers.
+        // Serialize only the brief CREATE DATABASE step so parallel test forks each get a
+        // separate database whose Flyway advisory lock and CREATE INDEX CONCURRENTLY never interfere.
+        admin.useHandle(handle -> {
+            handle.execute("SELECT pg_advisory_lock(" + CREATE_DATABASE_LOCK_KEY + ")");
+            try {
+                handle.execute("CREATE DATABASE " + databaseName);
+            }
+            finally {
+                handle.execute("SELECT pg_advisory_unlock(" + CREATE_DATABASE_LOCK_KEY + ")");
+            }
+        });
+        return databaseName;
+    }
+
+    public static void dropIsolatedDatabase(Jdbi admin, String databaseName)
+    {
+        admin.useHandle(handle -> handle.execute("DROP DATABASE IF EXISTS " + databaseName + " WITH (FORCE)"));
+    }
+
+    public static String jdbcUrlForDatabase(String jdbcUrl, String databaseName)
+    {
+        return jdbcUrl.replaceFirst("/[^/?]*(\\?|$)", "/" + databaseName + "$1");
+    }
 
     public static int findAvailablePort()
     {

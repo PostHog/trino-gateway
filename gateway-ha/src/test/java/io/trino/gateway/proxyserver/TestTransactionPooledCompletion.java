@@ -55,6 +55,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -111,13 +114,12 @@ class TestTransactionPooledCompletion
     void timedOutClientStillPersistsThroughReservedFourthConnection()
             throws Exception
     {
-        String schema = "pooled_completion_" + UUID.randomUUID().toString().replace("-", "");
-        admin.useHandle(handle -> handle.execute("CREATE SCHEMA " + schema));
+        String databaseName = createIsolatedDatabase(admin, "pooled_completion");
         try {
             HaGatewayConfiguration configuration = new HaGatewayConfiguration();
             DataStoreConfiguration database = new DataStoreConfiguration();
-            String schemaUrl = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
-            database.setJdbcUrl(schemaUrl + "&ApplicationName=" + schema);
+            String databaseUrl = jdbcUrlForDatabase(url, databaseName);
+            database.setJdbcUrl(databaseUrl + (databaseUrl.contains("?") ? "&" : "?") + "ApplicationName=" + databaseName);
             database.setUser(username);
             database.setPassword(password);
             database.setDriver("org.postgresql.Driver");
@@ -131,7 +133,7 @@ class TestTransactionPooledCompletion
             configuration.getTransactionAwareness().setMaxInFlightRequests(1);
             configuration.getTransactionAwareness().setCompletionThreads(1);
             FlywayMigration.migrate(database);
-            Jdbi observer = Jdbi.create(schemaUrl, username, password);
+            Jdbi observer = Jdbi.create(databaseUrl, username, password);
             try (GatewayDataSource source = new GatewayDataSource(configuration)) {
                 Jdbi pooled = HaGatewayProviderModule.provideJdbi(source);
                 PooledTransactionStoreFixture store = new PooledTransactionStoreFixture(pooled);
@@ -193,7 +195,7 @@ class TestTransactionPooledCompletion
                             int completionConnection = fourth.createQuery("SELECT pg_backend_pid()").mapTo(Integer.class).one();
                             assertThat(occupied).doesNotContain(completionConnection);
                             long connections = admin.withHandle(handle -> handle.createQuery("SELECT count(*) FROM pg_stat_activity WHERE application_name = :name")
-                                    .bind("name", schema).mapTo(Long.class).one());
+                                    .bind("name", databaseName).mapTo(Long.class).one());
                             assertThat(connections).isEqualTo(4);
                         }
                     }
@@ -206,7 +208,7 @@ class TestTransactionPooledCompletion
             }
         }
         finally {
-            admin.useHandle(handle -> handle.execute("DROP SCHEMA " + schema + " CASCADE"));
+            dropIsolatedDatabase(admin, databaseName);
         }
     }
 

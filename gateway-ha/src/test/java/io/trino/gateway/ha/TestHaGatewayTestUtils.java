@@ -61,6 +61,15 @@ class TestHaGatewayTestUtils
         assertThat(second).isBetween(1, 65535);
     }
 
+    @Test
+    void jdbcUrlForDatabaseReplacesDatabaseSegmentWithAndWithoutQueryParameters()
+    {
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://127.0.0.1:5432/postgres", "isolated_db"))
+                .isEqualTo("jdbc:postgresql://127.0.0.1:5432/isolated_db");
+        assertThat(HaGatewayTestUtils.jdbcUrlForDatabase("jdbc:postgresql://localhost:55000/test?loggerLevel=OFF", "isolated_db"))
+                .isEqualTo("jdbc:postgresql://localhost:55000/isolated_db?loggerLevel=OFF");
+    }
+
     private static JsonNode configuration(String resource)
             throws Exception
     {

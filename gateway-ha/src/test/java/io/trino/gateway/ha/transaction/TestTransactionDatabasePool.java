@@ -53,6 +53,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static io.trino.gateway.ha.HaGatewayTestUtils.createIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.dropIsolatedDatabase;
+import static io.trino.gateway.ha.HaGatewayTestUtils.jdbcUrlForDatabase;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.NOOP;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static java.util.Objects.requireNonNull;
@@ -275,12 +278,12 @@ class TestTransactionDatabasePool
     void productionDatabaseHasBoundedReusableConnections(String check)
             throws Exception
     {
-        String schema = "transaction_pool_" + UUID.randomUUID().toString().replace("-", "");
-        admin.useHandle(handle -> handle.execute("CREATE SCHEMA " + schema));
+        String databaseName = createIsolatedDatabase(admin, "transaction_pool");
+        String databaseUrl = jdbcUrlForDatabase(url, databaseName);
         try {
             HaGatewayConfiguration configuration = new HaGatewayConfiguration();
             DataStoreConfiguration database = new DataStoreConfiguration();
-            database.setJdbcUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+            database.setJdbcUrl(databaseUrl);
             database.setUser(username);
             database.setPassword(password);
             database.setDriver("org.postgresql.Driver");
@@ -344,9 +347,10 @@ class TestTransactionDatabasePool
                     PooledTransactionStoreFixture store = new PooledTransactionStoreFixture(pooled);
                     store.ensureBackend("blue", "http://blue.example.test", null, "group", "node", "abcde");
                     var admission = store.admitNew("blue", "owner", "group");
-                    try (var blocker = admin.open(); var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+                    Jdbi blockerDatabase = Jdbi.create(databaseUrl, username, password);
+                    try (var blocker = blockerDatabase.open(); var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
                         blocker.begin();
-                        blocker.createQuery("SELECT admission_id FROM " + schema + ".transaction_admission WHERE admission_id = :id FOR UPDATE")
+                        blocker.createQuery("SELECT admission_id FROM transaction_admission WHERE admission_id = :id FOR UPDATE")
                                 .bind("id", admission.id()).mapTo(UUID.class).one();
                         var update = executor.submit(() -> store.markUncertain(admission.id(), false));
                         try {
@@ -377,7 +381,7 @@ class TestTransactionDatabasePool
             assertThat(liveSessions).isZero();
         }
         finally {
-            admin.useHandle(handle -> handle.execute("DROP SCHEMA " + schema + " CASCADE"));
+            dropIsolatedDatabase(admin, databaseName);
         }
     }
 
