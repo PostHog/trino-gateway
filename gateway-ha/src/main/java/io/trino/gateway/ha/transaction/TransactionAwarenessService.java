@@ -133,6 +133,7 @@ public class TransactionAwarenessService
     private final boolean loadAwarePooledRouting;
     @Nullable
     private final PooledRoutingAffinity affinity;
+    private final Set<String> affinityUnmappedOperationalPrincipals;
     private final RecentDispatches recentDispatches;
     private final PendingSelections pendingSelections = new PendingSelections();
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
@@ -171,6 +172,7 @@ public class TransactionAwarenessService
         long decayTauNanos = Math.max(SECONDS.toNanos(1), Math.min(taskDelay.roundTo(NANOSECONDS), SECONDS.toNanos(15)));
         recentDispatches = new RecentDispatches(decayTauNanos);
         affinity = routing.isOrgAffinityPooledRoutingEnabled() ? new PooledRoutingAffinity(routing, 2 * taskDelay.roundTo(NANOSECONDS)) : null;
+        affinityUnmappedOperationalPrincipals = routing.getAffinityUnmappedOperationalPrincipals();
         identity = config.isEnabled() ? new TransactionIdentity(config.getIdentityKey()) : null;
         this.backendManager = backendManager;
         this.httpClient = httpClient;
@@ -186,6 +188,16 @@ public class TransactionAwarenessService
     {
         if (affinity != null) {
             affinity.observe(stats, nanoTime.getAsLong());
+            try {
+                lifecycleStats.updateAffinityActiveClusters(withDeadline(
+                        System.nanoTime() + SECONDS.toNanos(1),
+                        true,
+                        () -> store.activeAffinityClusters(TransactionLifecycleStats.MAX_AFFINITY_TENANTS)));
+            }
+            catch (RuntimeException e) {
+                lifecycleStats.updateAffinityActiveClusters(Map.of());
+                log.debug(e, "Could not read active affinity clusters");
+            }
         }
     }
 
@@ -349,11 +361,7 @@ public class TransactionAwarenessService
                         admission = store.admitTransaction(transaction.orElseThrow(), owner, tenantGate(request));
                     }
                     else {
-                        PoolStore.PoolRouting pooled = affinity == null ? pools.routing(group) : pools.routing(group, true);
-                        if (!pooled.pooled()) {
-                            throw classifiedRoutingError(503, "ROUTING_STATE_NOT_ACTIVE", "The hostname's pool is not active");
-                        }
-                        admission = admitPooled(group, owner, lease, request, pooled);
+                        admission = admitPooled(group, owner, lease, request);
                     }
                 }
                 else {
@@ -484,7 +492,12 @@ public class TransactionAwarenessService
 
     private List<PoolStore.Candidate> candidates(String group, PoolStore.PoolRouting pooled)
     {
-        List<PoolStore.Candidate> eligible = new ArrayList<>(registeredCandidates(group, pooled).stream()
+        return orderByLoadOrHealth(registeredCandidates(group, pooled));
+    }
+
+    private List<PoolStore.Candidate> orderByLoadOrHealth(List<PoolStore.Candidate> registered)
+    {
+        List<PoolStore.Candidate> eligible = new ArrayList<>(registered.stream()
                 .filter(PoolStore.Candidate::active)
                 .toList());
         Random rand = random();
@@ -626,15 +639,7 @@ public class TransactionAwarenessService
         }
     }
 
-    /**
-     * Selects one eligible pooled member for new independent work.
-     * <p>
-     * The candidate list joins the authoritative member phase with the legacy active-backend list, so
-     * ordinary selection can no longer pick a draining member. Cached health only orders candidates.
-     * A rejected candidate is reselected strictly before dispatch, bounded by
-     * {@code maxPreDispatchCandidates} and by the original request deadline. After dispatch nothing is
-     * reselected, retried or replayed.
-     */
+    // The coordinator authenticates this credential. The ledger enforces the deny-only tenant gate.
     @Nullable
     private TransactionStore.TenantGate tenantGate(HttpServletRequest request)
     {
@@ -646,42 +651,45 @@ public class TransactionAwarenessService
                 : null;
     }
 
-    private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request, PoolStore.PoolRouting pooled)
+    /**
+     * Selects new independent work from the pool's advisory snapshot. Availability rejections may
+     * retry before dispatch, bounded by the configured attempt count and original request deadline.
+     */
+    private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request)
     {
-        // Deny-only restriction, evaluated inside the admission transaction: it never grants access,
-        // and it is not consulted for query result continuations, so already dispatched work stays pinned.
         TransactionStore.TenantGate gate = tenantGate(request);
-        String tenant = null;
-        if (affinity != null) {
-            String principal = gate == null ? null : gate.principal();
-            List<String> tenants = principal == null ? List.of() : store.routingTenants(group, principal);
-            if (tenants.size() > 1 || (tenants.isEmpty() &&
-                    (pooled.tenantAdmissionEnabled() || (principal != null && TenantPrincipals.isQualifiedPrincipal(principal))))) {
-                throw tenantNotAdmittedError();
-            }
-            tenant = tenants.isEmpty() ? null : tenants.getFirst();
-            gate = new TransactionStore.TenantGate(principal, true, tenant);
+        String principal = gate == null ? null : gate.principal();
+        PoolStore.PoolRouting pooled = affinity == null ? pools.routing(group) : pools.affinityRouting(group, principal);
+        if (!pooled.pooled()) {
+            throw classifiedRoutingError(503, "ROUTING_STATE_NOT_ACTIVE", "The hostname's pool is not active");
         }
-        // A canary request names a host one label under a canary domain, and then runs only on the
-        // pool's canary build, leads included. It fails instead of falling back to another build: it
-        // must know its query ran on the canary. Every other request skips leads, which serve only
-        // canary requests. A pool without a canary treats a canary request like any other.
+
         boolean canary = isCanaryRequest(pooled, request);
-        PoolStore.PoolRouting lane = laneOf(pooled, canary);
-        PooledRoutingAffinity.Selection selection = affinity == null || tenant == null
-                ? null
-                : affinity.select(
-                tenant,
-                registeredCandidates(group, lane),
-                candidate -> cachedHealth(candidate.backendName()) && !BackendLoad.hasExplicitZeroWorkers(cachedStats(candidate.backendName())),
-                nanoTime.getAsLong());
-        List<PoolStore.Candidate> eligible = selection == null ? candidates(group, lane) : selection.candidates();
-        if (eligible.isEmpty()) {
+        List<PoolStore.Candidate> registered = registeredCandidates(group, laneOf(pooled, canary));
+        if (registered.stream().noneMatch(PoolStore.Candidate::active)) {
             if (canary) {
                 throw canaryNotServing();
             }
             throw classifiedRoutingError(503, "ROUTING_STATE_NOT_ACTIVE", "No pool member is currently eligible to admit new work");
         }
+
+        String tenant = null;
+        if (affinity != null) {
+            tenant = pooled.tenant();
+            boolean unmappedOperational = !pooled.tenantAdmissionEnabled() && principal != null && affinityUnmappedOperationalPrincipals.contains(principal);
+            if (pooled.ambiguousTenant() || (tenant == null && !unmappedOperational)) {
+                throw tenantNotAdmittedError();
+            }
+            gate = new TransactionStore.TenantGate(principal, true, tenant);
+        }
+        PooledRoutingAffinity.Selection selection = affinity == null || tenant == null
+                ? null
+                : affinity.select(
+                tenant,
+                registered,
+                candidate -> cachedHealth(candidate.backendName()) && !BackendLoad.hasExplicitZeroWorkers(cachedStats(candidate.backendName())),
+                nanoTime.getAsLong());
+        List<PoolStore.Candidate> eligible = selection == null ? orderByLoadOrHealth(registered) : selection.candidates();
         StoreException lastRejection = null;
         int attempts = 0;
         for (PoolStore.Candidate candidate : eligible) {
@@ -701,12 +709,12 @@ public class TransactionAwarenessService
                     recentDispatches.record(admission.backend().name(), nanoTime.getAsLong());
                 }
                 if (selection != null) {
-                    boolean retried = attempts > 1;
+                    boolean memorySpillover = attempts == 1 && selection.memorySpillover();
                     lifecycleStats.affinityAdmission(
                             tenant,
-                            retried || selection.unavailableHome(),
-                            !retried && selection.memorySpillover(),
-                            !retried && selection.pressuredFallback());
+                            !candidate.equals(selection.home()) && (!memorySpillover || selection.unavailableHome()),
+                            memorySpillover,
+                            attempts == 1 && selection.pressuredFallback());
                 }
                 return admission;
             }
@@ -732,9 +740,7 @@ public class TransactionAwarenessService
         throw classifiedRoutingError(503, "ROUTING_STATE_NOT_ACTIVE", "No pool member is currently eligible to admit new work");
     }
 
-    /**
-     * Advisory: an unknown or unhealthy cached status only deprioritizes a candidate.
-     */
+    // Affinity prefers cached-healthy members and can still try ACTIVE members when all are unavailable.
     private boolean cachedHealth(String backendName)
     {
         return routingManager != null && routingManager.getBackEndHealth(backendName)
@@ -1432,7 +1438,7 @@ public class TransactionAwarenessService
             int status = switch (e.code()) {
                 case NOT_FOUND -> 404;
                 case OWNER_MISMATCH -> 403;
-                case NOT_ACTIVE -> 503;
+                case NOT_ACTIVE, TENANT_BINDING_CHANGED -> 503;
                 default -> 409;
             };
             throw classifiedRoutingError(status, "ROUTING_STATE_" + e.code(), "Transaction routing state rejected the operation: " + e.code());

@@ -109,7 +109,7 @@ public final class TransactionStore
 
     public enum ErrorCode
     {
-        NOT_FOUND, OWNER_MISMATCH, CONFLICT, SEALED, NOT_DRAINED, NOT_ACTIVE, STALE_GENERATION, TENANT_NOT_ADMITTED
+        NOT_FOUND, OWNER_MISMATCH, CONFLICT, SEALED, NOT_DRAINED, NOT_ACTIVE, STALE_GENERATION, TENANT_NOT_ADMITTED, TENANT_BINDING_CHANGED
     }
 
     public static final class StoreException
@@ -158,11 +158,6 @@ public final class TransactionStore
         }
     }
 
-    List<String> routingTenants(String poolId, String principal)
-    {
-        return jdbi.withHandle(handle -> tenantBindings(handle, poolId, principal).stream().map(TenantBinding::tenant).toList());
-    }
-
     public Admission admitPooledMember(String poolId, String backendName, String ownerHash)
     {
         return admitPooledMember(poolId, backendName, ownerHash, null);
@@ -182,13 +177,20 @@ public final class TransactionStore
         return jdbi.inReadCommittedTransaction(handle -> {
             lockRoute(handle, poolId, false);
             check(isPooledMode(handle, poolId), ErrorCode.CONFLICT, "Routing group is not in pooled mode");
-            checkTenantAdmitted(handle, poolId, gate);
+            boolean verifyAffinity = gate != null && gate.verifyAffinityTenant();
+            if (!verifyAffinity) {
+                checkTenantAdmitted(handle, poolId, gate);
+            }
             BackendRef backend = shareBackend(handle, backendName);
             check(expectedIncarnation == null || expectedIncarnation.equals(backend.incarnation()), ErrorCode.CONFLICT, "The selected member was replaced");
             check(poolId.equals(memberPool(handle, backend)), ErrorCode.CONFLICT, "Backend is not a member of this pool");
             check(backend.routingGroup().equals(poolId), ErrorCode.CONFLICT, "Backend belongs to another routing group");
             check(backendState(handle, backend).equals("ACTIVE"), ErrorCode.NOT_ACTIVE, "Member does not accept new statements");
-            return insertAdmission(handle, backend, ownerHash, null, null);
+            if (verifyAffinity) {
+                // Only members that can still admit this request need the authoritative binding check.
+                checkTenantAdmitted(handle, poolId, gate);
+            }
+            return insertAdmission(handle, backend, ownerHash, null, null, gate == null ? null : gate.affinityTenant());
         });
     }
 
@@ -609,14 +611,19 @@ public final class TransactionStore
 
     private static Admission insertAdmission(Handle handle, BackendRef backend, String ownerHash, @Nullable String transactionId, @Nullable String queryId)
     {
+        return insertAdmission(handle, backend, ownerHash, transactionId, queryId, null);
+    }
+
+    private static Admission insertAdmission(Handle handle, BackendRef backend, String ownerHash, @Nullable String transactionId, @Nullable String queryId, @Nullable String affinityTenant)
+    {
         check(ownerHash != null && !ownerHash.isEmpty(), ErrorCode.OWNER_MISMATCH, "Missing owner binding");
         UUID id = UUID.randomUUID();
         handle.createUpdate(
                         """
-                        INSERT INTO transaction_admission (admission_id, incarnation, owner_hash, transaction_id, query_id, state)
-                        VALUES (:id, :backend, :owner, :transaction, :query, 'PENDING')
+                        INSERT INTO transaction_admission (admission_id, incarnation, owner_hash, transaction_id, query_id, affinity_tenant, state)
+                        VALUES (:id, :backend, :owner, :transaction, :query, :tenant, 'PENDING')
                         """).bind("id", id).bind("backend", backend.incarnation()).bind("owner", ownerHash)
-                .bind("transaction", transactionId).bind("query", queryId).execute();
+                .bind("transaction", transactionId).bind("query", queryId).bind("tenant", affinityTenant).execute();
         return new Admission(id, backend, ownerHash, transactionId, queryId);
     }
 
@@ -814,7 +821,7 @@ public final class TransactionStore
             check(gate.affinityTenant() == null
                             ? bindings.isEmpty()
                             : bindings.size() == 1 && gate.affinityTenant().equals(bindings.getFirst().tenant()),
-                    ErrorCode.TENANT_NOT_ADMITTED,
+                    ErrorCode.TENANT_BINDING_CHANGED,
                     "The request's tenant binding changed during routing");
         }
         if (enabled) {
@@ -831,9 +838,7 @@ public final class TransactionStore
         return handle.createQuery(
                         """
                         WITH tenants AS (
-                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :principal
-                          UNION
-                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :anchor
+                          SELECT DISTINCT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal IN (:principal, :anchor)
                         )
                         SELECT t.tenant, coalesce(a.state, 'PENDING') AS state
                         FROM tenants t
@@ -843,6 +848,41 @@ public final class TransactionStore
                 .bind("anchor", TenantPrincipals.serviceRoutingAnchor(principal).orElse(null))
                 .map((rs, _) -> new TenantBinding(rs.getString("tenant"), rs.getString("state")))
                 .list();
+    }
+
+    /**
+     * One read snapshot covers work transitioning from an admission to a query or transaction.
+     * The original submission supplies the tenant even when another replica handles the work.
+     */
+    Map<String, Long> activeAffinityClusters(int limit)
+    {
+        return jdbi.withHandle(handle -> handle.createQuery(
+                        """
+                        WITH live_work AS (
+                          SELECT affinity_tenant, incarnation
+                          FROM transaction_admission
+                          WHERE state <> 'COMPLETE' AND affinity_tenant IS NOT NULL
+                          UNION ALL
+                          SELECT a.affinity_tenant, q.incarnation
+                          FROM transaction_query q
+                          LEFT JOIN transaction_binding t ON t.transaction_id = q.transaction_id
+                          JOIN transaction_admission a ON a.query_id = coalesce(t.start_query_id, q.query_id) AND a.incarnation = q.incarnation
+                          WHERE NOT q.terminal AND a.affinity_tenant IS NOT NULL
+                          UNION ALL
+                          SELECT a.affinity_tenant, t.incarnation
+                          FROM transaction_binding t
+                          JOIN transaction_admission a ON a.query_id = t.start_query_id AND a.incarnation = t.incarnation
+                          WHERE t.state = 'OPEN' AND a.affinity_tenant IS NOT NULL
+                        )
+                        SELECT affinity_tenant, count(DISTINCT incarnation) AS clusters
+                        FROM live_work
+                        GROUP BY affinity_tenant
+                        ORDER BY clusters DESC, affinity_tenant
+                        LIMIT :limit
+                        """)
+                .bind("limit", limit)
+                .map((rs, _) -> Map.entry(rs.getString("affinity_tenant"), rs.getLong("clusters")))
+                .collect(java.util.stream.Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue)));
     }
 
     static boolean isPooledMode(Handle handle, String routingGroup)

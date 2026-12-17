@@ -301,19 +301,28 @@ routing:
   affinityMaxMemoryPressure: 0.85
   affinityMemoryPressureExit: 0.70
   affinityMemoryOverloadConsecutiveSamples: 2
+  affinityUnmappedOperationalPrincipals: []  # exact Basic principal names
 ```
 
-Tenant affinity requires transaction awareness and the
+Tenant affinity requires transaction awareness, pooled member lifecycle, and the
 `TRINO_BASIC_PRINCIPAL` tenant identity source. Gateway resolves the same
-qualified Basic principal used for admission to its published tenant ID.
+qualified Basic principal used for admission to its published tenant ID in the
+same database read as pool membership. Admission verifies the binding again
+inside its transaction. If the binding changed during selection, Gateway
+returns a retryable 503 before dispatch.
 Service credentials follow their published routing anchor. The coordinator
-still authenticates the forwarded credential. An unmapped qualified login
-receives a Basic challenge. Unbound operational logins follow the existing
-ordering and remain subject to the pool's admission policy.
+still authenticates the forwarded credential. An empty lane returns 503.
+When a lane is serving, an unmapped login receives a Basic challenge even if
+tenant admission is off. For a pool with tenant admission off, explicitly
+allowlisted operational Basic principals without a binding use the existing
+ordering. The allowlist uses the exact principal after host qualification.
+An allowlisted principal with a tenant binding follows that tenant's affinity.
 
 Gateway ranks healthy, active members with rendezvous hashing over the tenant
 and member instance IDs. An explicit zero-worker observation excludes a member.
-Missing worker counts leave it eligible. Canary requests use the same tenant
+Missing worker counts leave it eligible. If the health and worker filters
+exclude every ACTIVE member, Gateway tries ACTIVE members in rendezvous
+order without memory spillover. Canary requests use the same tenant
 ID and rank only the members in the canary revision. Query continuations and
 statements in an open transaction keep their durable coordinator binding.
 
@@ -324,26 +333,38 @@ home first. Availability rejections before dispatch can move down the ranked
 list within `maxPreDispatchCandidates`.
 
 The thresholds must lie strictly between zero and one, with exit below enter.
-Each Gateway enters overload after consecutive monitor refreshes strictly
-above the enter threshold and exits after consecutive refreshes strictly below
-the exit threshold. Missing samples break the streak. A snapshot older than
-twice `monitor.taskDelay` cannot trigger a memory spillover. Gateway replicas
-can converge at different refresh times. Use a monitor interval at least as
-long as the scrape interval so consecutive refreshes can see distinct scrapes.
+Each Gateway enters overload after consecutive fresh samples strictly above
+the enter threshold and exits after consecutive fresh samples strictly below
+the exit threshold. Missing samples break the streak. A monitoring gap beyond
+twice `monitor.taskDelay` clears the previous overload state. Gateway replicas
+can converge at different refresh times.
 
-Set `monitor.loadRawMemoryPressureQuery` to the ratio of reserved query memory
-to maximum query memory, with one series per `backend`. Configure this query
-whenever the legacy memory query incorporates CPU or another load signal.
-If the dedicated query is omitted, affinity uses the standard memory ratio.
-If the dedicated query fails or omits a backend, raw memory is unknown for
-that backend. Queue depth and running query counts do not enter the affinity
-decision.
+For Prometheus-based spillover, set both `monitor.loadRawMemoryPressureQuery`
+and `monitor.loadRawMemoryPressureTimestampQuery`. The first returns reserved
+query memory divided by maximum query memory. The second returns the oldest
+scrape timestamp of the inputs to that ratio, in epoch seconds. Use
+`timestamp()` on the source series before combining them. Both queries must
+return one series per `backend`. Gateway evaluates them at the same time and
+counts each strictly newer scrape once. Scrapes older than two minutes expire.
+If either series is absent, or if both queries are omitted, there is no
+Prometheus-based memory spillover for that backend. Built-in monitors still
+use their own reserved-to-maximum memory ratio. Queue depth and running
+query counts never enter the tenant affinity decision.
 
 `TransactionLifecycleStats` exports counters for home hits, memory pressure
 spillovers, unavailable-primary spillovers, and routing back to a pressured
-home when its successor is unsuitable. Each Gateway exports spillover counts
-for up to 128 tenant hashes and aggregates additional tenants in the overflow
-counter.
+home when its successor is unsuitable. The per-tenant counter records memory
+spillovers only and keeps the 128 most recently used counters. Eviction
+removes the metric and resets its count if that tenant spills again.
+
+`TenantAffinityActiveClusters` reports the number of distinct coordinator
+incarnations holding each tenant's unfinished queries, open transactions, or
+unresolved submissions. It reads the shared ledger and exports gauges for up
+to 128 tenants with the most active clusters. Gauges disappear when their
+tenant's work settles. The gauge covers work admitted with tenant affinity
+since the schema upgrade. Tenant hashes are keyed per Gateway process and are
+stable within that process. Use aggregate counters for comparisons across
+replicas or restarts.
 
 ### Canary lane
 

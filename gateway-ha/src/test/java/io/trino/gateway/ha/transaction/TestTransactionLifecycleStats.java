@@ -21,6 +21,7 @@ import org.weakref.jmx.MBeanExporter;
 import javax.management.MBeanServerFactory;
 import javax.management.ObjectName;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -100,28 +101,62 @@ class TestTransactionLifecycleStats
     }
 
     @Test
-    void exportsBoundedTenantAffinityCountersAndTracksEachSpillOnce()
+    void exportsMemorySpilloversOnlyAndEvictsTheLeastRecentlyUsedCounter()
             throws Exception
     {
         var server = MBeanServerFactory.newMBeanServer();
         var stats = new TransactionLifecycleStats();
         stats.setExporter(new MBeanExporter(server));
         stats.affinityAdmission("tenant-0", false, false, true);
+        for (int index = 0; index < 200; index++) {
+            stats.affinityAdmission("tenant-" + index, true, false, false);
+        }
+        var pattern = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinitySpilloverStats,*");
+        assertThat(server.queryNames(pattern, null)).isEmpty();
+
         stats.affinityAdmission("tenant-0", true, true, false);
-        for (int index = 0; index < 129; index++) {
+        ObjectName oldest = server.queryNames(pattern, null).iterator().next();
+        for (int index = 1; index < 128; index++) {
             stats.affinityAdmission("tenant-" + index, false, true, false);
         }
+        stats.affinityAdmission("tenant-1", false, true, false);
+        Set<ObjectName> beforeEviction = server.queryNames(pattern, null);
+        stats.affinityAdmission("tenant-new", false, true, false);
 
         assertThat(stats.getAffinityHomeHits().getTotalCount()).isEqualTo(1);
-        assertThat(stats.getAffinityUnavailablePrimarySpillovers().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityUnavailablePrimarySpillovers().getTotalCount()).isEqualTo(201);
         assertThat(stats.getAffinityMemoryPressureSpillovers().getTotalCount()).isEqualTo(130);
         assertThat(stats.getAffinityPressuredFallbacks().getTotalCount()).isEqualTo(1);
-        assertThat(stats.getAffinityTenantSpilloverOverflow().getTotalCount()).isEqualTo(1);
-        Set<ObjectName> names = server.queryNames(new ObjectName("io.trino.gateway.ha.transaction:tenant_hash=*,*"), null);
+        assertThat(stats.getAffinityTenantSpilloverEvictions().getTotalCount()).isEqualTo(1);
+        Set<ObjectName> names = server.queryNames(pattern, null);
         assertThat(names).hasSize(128);
-        String tenantHash = sha256().hashString("tenant-0", UTF_8).toString();
-        ObjectName tenant = names.stream().filter(name -> tenantHash.equals(name.getKeyProperty("tenant_hash"))).findFirst().orElseThrow();
-        assertThat(server.getAttribute(tenant, "Spillovers.TotalCount")).isEqualTo(2L);
+        assertThat(names).doesNotContain(oldest);
+        assertThat(names.stream().filter(name -> !beforeEviction.contains(name)).toList()).hasSize(1);
+    }
+
+    @Test
+    void activeClusterGaugeIsRemovedWhenWorkFinishesAndSharesThePrivateTenantHash()
+            throws Exception
+    {
+        var server = MBeanServerFactory.newMBeanServer();
+        var stats = new TransactionLifecycleStats();
+        stats.setExporter(new MBeanExporter(server));
+        stats.affinityAdmission("tenant-0", false, true, false);
+        stats.updateAffinityActiveClusters(Map.of("tenant-0", 2L));
+
+        var active = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinityActiveClusters,*");
+        var spillovers = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinitySpilloverStats,*");
+        var gauge = server.queryNames(active, null).iterator().next();
+        var counter = server.queryNames(spillovers, null).iterator().next();
+        assertThat(gauge.getKeyProperty("tenant_hash"))
+                .isEqualTo(counter.getKeyProperty("tenant_hash"))
+                .isNotEqualTo(sha256().hashString("tenant-0", UTF_8).toString());
+        assertThat(server.getAttribute(gauge, "ActiveClusters")).isEqualTo(2L);
+        stats.updateAffinityActiveClusters(Map.of("tenant-0", 1L));
+        assertThat(server.getAttribute(gauge, "ActiveClusters")).isEqualTo(1L);
+        stats.updateAffinityActiveClusters(Map.of());
+        assertThat(server.queryNames(active, null)).isEmpty();
+        assertThat(server.queryNames(spillovers, null)).containsExactly(counter);
     }
 
     static final class CapturedLogs

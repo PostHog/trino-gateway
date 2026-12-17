@@ -13,7 +13,7 @@
  */
 package io.trino.gateway.ha.clustermonitor;
 
-import java.util.OptionalDouble;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 
@@ -30,9 +30,10 @@ public record ExternalLoad(
         OptionalLong reservedQueryMemoryBytes,
         OptionalLong maxQueryMemoryBytes,
         OptionalInt workerCount,
-        boolean rawMemoryPressureConfigured,
-        OptionalDouble rawMemoryPressure)
+        Optional<RawMemorySample> rawMemorySample)
 {
+    public record RawMemorySample(double pressure, long evaluatedAtMillis, long scrapedAtMillis) {}
+
     public ExternalLoad
     {
         requireNonNull(queuedQueryCount, "queuedQueryCount is null");
@@ -40,7 +41,7 @@ public record ExternalLoad(
         requireNonNull(reservedQueryMemoryBytes, "reservedQueryMemoryBytes is null");
         requireNonNull(maxQueryMemoryBytes, "maxQueryMemoryBytes is null");
         requireNonNull(workerCount, "workerCount is null");
-        requireNonNull(rawMemoryPressure, "rawMemoryPressure is null");
+        requireNonNull(rawMemorySample, "rawMemorySample is null");
     }
 
     public ExternalLoad(
@@ -50,7 +51,7 @@ public record ExternalLoad(
             OptionalLong maxQueryMemoryBytes,
             OptionalInt workerCount)
     {
-        this(queuedQueryCount, runningQueryCount, reservedQueryMemoryBytes, maxQueryMemoryBytes, workerCount, false, OptionalDouble.empty());
+        this(queuedQueryCount, runningQueryCount, reservedQueryMemoryBytes, maxQueryMemoryBytes, workerCount, Optional.empty());
     }
 
     public ExternalLoad(
@@ -64,11 +65,6 @@ public record ExternalLoad(
 
     public static ExternalLoad unknown()
     {
-        return unknown(false);
-    }
-
-    public static ExternalLoad unknown(boolean rawMemoryPressureConfigured)
-    {
-        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.empty(), rawMemoryPressureConfigured, OptionalDouble.empty());
+        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.empty());
     }
 }

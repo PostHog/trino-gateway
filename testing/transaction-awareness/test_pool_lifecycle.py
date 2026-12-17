@@ -424,6 +424,20 @@ class PoolLifecycleContract(unittest.TestCase):
                 self.assertEqual(by_coordinator[response.json()["id"].rsplit("_", 1)[1]], expected)
                 return response
 
+            def wait_for_active_clusters(expected):
+                deadline = time.monotonic() + 10
+                while True:
+                    gauges = []
+                    for gateway in gateways:
+                        metrics = request(gateway + "/metrics")
+                        self.assertEqual(metrics.status, 200, metrics.body)
+                        gauges.append([float(line.split()[-1]) for line in metrics.body.decode().splitlines()
+                                       if not line.startswith("#") and "TenantAffinityActiveClusters" in line])
+                    if gauges == [expected, expected]:
+                        return
+                    self.assertLess(time.monotonic(), deadline, gauges)
+                    time.sleep(0.1)
+
             for replica in (0, 1):
                 for user, host in (("root", "acme.example.test"), ("acme.analyst", "trino.example.test"),
                                    ("svc_" + "a" * 24, "acme.example.test")):
@@ -440,12 +454,17 @@ class PoolLifecycleContract(unittest.TestCase):
                 "operationId": "drain-home", "stepId": "drain", "controllerEpoch": epoch, "ownerIdentity": self.OWNER,
                 "expectedGeneration": members[ranked[0]]["generation"]}, replica=1))
 
+            independent = submit(1, "SELECT 3", auth, ranked[1])
+            wait_for_active_clusters([2])
+            self.assertTrue(all(page.status == 200 for page in finish(independent, gateways[1])))
+            wait_for_active_clusters([1])
+
             continuation = request(through_gateway(pending.json()["nextUri"], gateways[1]))
             self.assertEqual(continuation.status, 200, continuation.body)
             self.assertEqual(continuation.json()["id"], pending.json()["id"])
             self.assertTrue(all(page.status == 200 for page in finish(continuation, gateways[1])))
             self.assertTrue(all(page.status == 200 for page in finish(submit(1, "COMMIT", inside, ranked[0]), gateways[1])))
-            self.assertTrue(all(page.status == 200 for page in finish(submit(1, "SELECT 3", auth, ranked[1]), gateways[1])))
+            wait_for_active_clusters([])
 
             metrics = request(gateways[1] + "/metrics")
             self.assertEqual(metrics.status, 200, metrics.body)
@@ -453,10 +472,7 @@ class PoolLifecycleContract(unittest.TestCase):
             for metric, expected in (("AffinityHomeHits", 3), ("AffinityUnavailablePrimarySpillovers", 1)):
                 counts = [float(line.split()[-1]) for line in samples if "TransactionLifecycleStats" in line and metric in line]
                 self.assertEqual(counts, [expected])
-            tenant_hash = hashlib.sha256(tenant.encode()).hexdigest()
-            spillovers = [line for line in samples if "TenantAffinitySpilloverStats" in line and tenant_hash in line]
-            self.assertEqual(len(spillovers), 1, spillovers)
-            self.assertEqual(float(spillovers[0].split()[-1]), 1)
+            self.assertFalse(any("TenantAffinitySpilloverStats" in line for line in samples))
 
     def test_transactions_and_continuations_stay_pinned_while_a_member_drains(self):
         with local_gateways(pool=POOL_CONFIG, backend_names=MEMBERS[:3]) as (gateways, backends, token):

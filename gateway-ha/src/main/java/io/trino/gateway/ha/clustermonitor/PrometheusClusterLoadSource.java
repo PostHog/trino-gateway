@@ -23,7 +23,9 @@ import io.airlift.http.client.StringResponseHandler.StringResponse;
 import io.airlift.json.ObjectMapperProvider;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.gateway.ha.clustermonitor.ExternalLoad.RawMemorySample;
 import io.trino.gateway.ha.config.MonitorConfiguration;
+import jakarta.annotation.Nullable;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -34,7 +36,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -82,6 +83,7 @@ public class PrometheusClusterLoadSource
     private final Optional<String> reservedMemoryQuery;
     private final Optional<String> maxMemoryQuery;
     private final Optional<String> rawMemoryPressureQuery;
+    private final Optional<String> rawMemoryPressureTimestampQuery;
     private final Optional<String> workerCountQuery;
     private final Duration timeout;
     private final AtomicLong lastWarnNanos = new AtomicLong(System.nanoTime() - WARN_INTERVAL_NANOS);
@@ -109,6 +111,7 @@ public class PrometheusClusterLoadSource
         reservedMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadReservedMemoryQuery())).filter(query -> !query.isEmpty());
         maxMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadMaxMemoryQuery())).filter(query -> !query.isEmpty());
         rawMemoryPressureQuery = Optional.of(nullToEmpty(configuration.getLoadRawMemoryPressureQuery())).filter(query -> !query.isEmpty());
+        rawMemoryPressureTimestampQuery = Optional.of(nullToEmpty(configuration.getLoadRawMemoryPressureTimestampQuery())).filter(query -> !query.isEmpty());
         workerCountQuery = Optional.of(nullToEmpty(configuration.getLoadWorkerCountQuery())).filter(query -> !query.isEmpty());
         if (url.isEmpty()) {
             timeout = null;
@@ -122,6 +125,9 @@ public class PrometheusClusterLoadSource
         }
         if (reservedMemoryQuery.isPresent() != maxMemoryQuery.isPresent()) {
             throw new IllegalArgumentException("Set both loadReservedMemoryQuery and loadMaxMemoryQuery, or neither");
+        }
+        if (rawMemoryPressureQuery.isPresent() != rawMemoryPressureTimestampQuery.isPresent()) {
+            throw new IllegalArgumentException("Set both loadRawMemoryPressureQuery and loadRawMemoryPressureTimestampQuery, or neither");
         }
         // The refresh waits for the load source, so a long wait would delay health updates.
         if (timeout.compareTo(configuration.getTaskDelay()) >= 0) {
@@ -149,33 +155,37 @@ public class PrometheusClusterLoadSource
         try {
             // Send all queries before waiting, so that the refresh takes at most one timeout.
             List<HttpResponseFuture<StringResponse>> sent = new ArrayList<>();
-            Map<String, Double> queuedValues;
-            Map<String, Double> runningValues;
-            Optional<Map<String, Double>> reservedValues;
-            Optional<Map<String, Double>> maxValues;
-            Optional<Map<String, Double>> workerValues;
-            Optional<Map<String, Double>> rawPressureValues;
+            Map<String, Sample> queuedValues;
+            Map<String, Sample> runningValues;
+            Map<String, Sample> reservedValues;
+            Map<String, Sample> maxValues;
+            Map<String, Sample> workerValues;
+            Map<String, Sample> rawPressureValues;
+            Map<String, Sample> rawTimestampValues;
             try {
-                HttpResponseFuture<StringResponse> queued = queuedQueriesQuery.isEmpty() ? null : send(queuedQueriesQuery, sent);
-                HttpResponseFuture<StringResponse> running = runningQueriesQuery.isEmpty() ? null : send(runningQueriesQuery, sent);
-                Optional<HttpResponseFuture<StringResponse>> reserved = reservedMemoryQuery.map(query -> send(query, sent));
-                Optional<HttpResponseFuture<StringResponse>> max = maxMemoryQuery.map(query -> send(query, sent));
-                Optional<HttpResponseFuture<StringResponse>> workers = workerCountQuery.map(query -> send(query, sent));
-                Optional<HttpResponseFuture<StringResponse>> rawPressure = rawMemoryPressureQuery.map(query -> send(query, sent));
+                HttpResponseFuture<StringResponse> queued = queuedQueriesQuery.isEmpty() ? null : send(queuedQueriesQuery, sent, "");
+                HttpResponseFuture<StringResponse> running = runningQueriesQuery.isEmpty() ? null : send(runningQueriesQuery, sent, "");
+                HttpResponseFuture<StringResponse> reserved = reservedMemoryQuery.map(query -> send(query, sent, "")).orElse(null);
+                HttpResponseFuture<StringResponse> max = maxMemoryQuery.map(query -> send(query, sent, "")).orElse(null);
+                HttpResponseFuture<StringResponse> workers = workerCountQuery.map(query -> send(query, sent, "")).orElse(null);
+                String evaluationTime = "&time=" + System.currentTimeMillis() / 1000.0;
+                HttpResponseFuture<StringResponse> rawPressure = rawMemoryPressureQuery.map(query -> send(query, sent, evaluationTime)).orElse(null);
+                HttpResponseFuture<StringResponse> rawTimestamp = rawMemoryPressureTimestampQuery.map(query -> send(query, sent, evaluationTime)).orElse(null);
                 long deadline = System.nanoTime() + timeout.roundTo(TimeUnit.NANOSECONDS);
-                queuedValues = queued == null ? Map.of() : await(queued, deadline, "queued queries");
-                runningValues = running == null ? Map.of() : await(running, deadline, "running queries");
-                reservedValues = reserved.map(future -> await(future, deadline, "reserved memory"));
-                maxValues = max.map(future -> await(future, deadline, "maximum memory"));
-                workerValues = workers.map(future -> await(future, deadline, "worker count"));
-                rawPressureValues = rawPressure.map(future -> await(future, deadline, "raw memory pressure"));
+                queuedValues = await(queued, deadline, "queued queries");
+                runningValues = await(running, deadline, "running queries");
+                reservedValues = await(reserved, deadline, "reserved memory");
+                maxValues = await(max, deadline, "maximum memory");
+                workerValues = await(workers, deadline, "worker count");
+                rawPressureValues = await(rawPressure, deadline, "raw memory pressure");
+                rawTimestampValues = await(rawTimestamp, deadline, "raw memory scrape timestamp");
             }
             finally {
                 sent.forEach(future -> future.cancel(true));
             }
             List<ClusterStats> enriched = new ArrayList<>(stats.size());
             for (ClusterStats clusterStats : stats) {
-                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues, workerValues, rawPressureValues));
+                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues, workerValues, rawPressureValues, rawTimestampValues));
             }
             // A query that returned no usable series has already logged its own reason.
             if (!queuedValues.isEmpty() && !runningValues.isEmpty() && !enriched.isEmpty()
@@ -193,7 +203,7 @@ public class PrometheusClusterLoadSource
             try {
                 List<ClusterStats> unknown = new ArrayList<>(stats.size());
                 for (ClusterStats clusterStats : stats) {
-                    unknown.add(clusterStats.toBuilder().externalLoad(Optional.of(ExternalLoad.unknown(rawMemoryPressureQuery.isPresent()))).build());
+                    unknown.add(clusterStats.toBuilder().externalLoad(Optional.of(ExternalLoad.unknown())).build());
                 }
                 return unknown;
             }
@@ -205,31 +215,43 @@ public class PrometheusClusterLoadSource
 
     private static ClusterStats merge(
             ClusterStats stats,
-            Map<String, Double> queued,
-            Map<String, Double> running,
-            Optional<Map<String, Double>> reserved,
-            Optional<Map<String, Double>> max,
-            Optional<Map<String, Double>> workers,
-            Optional<Map<String, Double>> rawPressure)
+            Map<String, Sample> queued,
+            Map<String, Sample> running,
+            Map<String, Sample> reserved,
+            Map<String, Sample> max,
+            Map<String, Sample> workers,
+            Map<String, Sample> rawPressure,
+            Map<String, Sample> rawTimestamp)
     {
         String backend = stats.clusterId();
-        Double queuedValue = queued.get(backend);
-        Double runningValue = running.get(backend);
+        Sample queuedValue = queued.get(backend);
+        Sample runningValue = running.get(backend);
         boolean countsKnown = queuedValue != null && runningValue != null;
-        Double reservedValue = reserved.map(values -> values.get(backend)).orElse(null);
-        Double maxValue = max.map(values -> values.get(backend)).orElse(null);
+        Sample reservedValue = reserved.get(backend);
+        Sample maxValue = max.get(backend);
         boolean memoryKnown = reservedValue != null && maxValue != null;
-        Double workerValue = workers.map(values -> values.get(backend)).orElse(null);
-        Double rawPressureValue = rawPressure.map(values -> values.get(backend)).orElse(null);
+        Sample workerValue = workers.get(backend);
         ExternalLoad load = new ExternalLoad(
-                countsKnown ? OptionalInt.of(toCount(queuedValue)) : OptionalInt.empty(),
-                countsKnown ? OptionalInt.of(toCount(runningValue)) : OptionalInt.empty(),
-                memoryKnown ? OptionalLong.of(toBytes(reservedValue)) : OptionalLong.empty(),
-                memoryKnown ? OptionalLong.of(toBytes(maxValue)) : OptionalLong.empty(),
-                workerValue != null ? OptionalInt.of(toCount(workerValue)) : OptionalInt.empty(),
-                rawPressure.isPresent(),
-                rawPressureValue != null ? OptionalDouble.of(Math.min(1, rawPressureValue)) : OptionalDouble.empty());
+                countsKnown ? OptionalInt.of(toCount(queuedValue.value())) : OptionalInt.empty(),
+                countsKnown ? OptionalInt.of(toCount(runningValue.value())) : OptionalInt.empty(),
+                memoryKnown ? OptionalLong.of(toBytes(reservedValue.value())) : OptionalLong.empty(),
+                memoryKnown ? OptionalLong.of(toBytes(maxValue.value())) : OptionalLong.empty(),
+                workerValue != null ? OptionalInt.of(toCount(workerValue.value())) : OptionalInt.empty(),
+                rawMemorySample(rawPressure.get(backend), rawTimestamp.get(backend)));
         return stats.toBuilder().externalLoad(Optional.of(load)).build();
+    }
+
+    private static Optional<RawMemorySample> rawMemorySample(@Nullable Sample pressure, @Nullable Sample scrape)
+    {
+        if (pressure == null || scrape == null) {
+            return Optional.empty();
+        }
+        long evaluatedAt = Math.min(pressure.timestampMillis(), scrape.timestampMillis());
+        long scrapedAt = Math.round(scrape.value() * 1000);
+        if (scrapedAt <= 0 || scrapedAt > evaluatedAt) {
+            return Optional.empty();
+        }
+        return Optional.of(new RawMemorySample(Math.min(1, pressure.value()), evaluatedAt, scrapedAt));
     }
 
     private static int toCount(double value)
@@ -242,22 +264,25 @@ public class PrometheusClusterLoadSource
         return (long) Math.min(Long.MAX_VALUE, value);
     }
 
-    private HttpResponseFuture<StringResponse> send(String query, List<HttpResponseFuture<StringResponse>> sent)
+    private HttpResponseFuture<StringResponse> send(String query, List<HttpResponseFuture<StringResponse>> sent, String evaluationTime)
     {
         // Send the query as a form body. In a URL query string, a raw '+' (as in the regex "(.+)") is
         // decoded as a space by Prometheus-compatible servers, which silently changes the query.
         Request request = preparePost()
                 .setUri(queryUri.orElseThrow())
                 .setHeader(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .setBodyGenerator(createStaticBodyGenerator("query=" + URLEncoder.encode(query, UTF_8), UTF_8))
+                .setBodyGenerator(createStaticBodyGenerator("query=" + URLEncoder.encode(query, UTF_8) + evaluationTime, UTF_8))
                 .build();
         HttpResponseFuture<StringResponse> future = httpClient.executeAsync(request, createStringResponseHandler());
         sent.add(future);
         return future;
     }
 
-    private Map<String, Double> await(HttpResponseFuture<StringResponse> future, long deadlineNanos, String metric)
+    private Map<String, Sample> await(@Nullable HttpResponseFuture<StringResponse> future, long deadlineNanos, String metric)
     {
+        if (future == null) {
+            return Map.of();
+        }
         try {
             StringResponse response = future.get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
             if (response.getStatusCode() != 200) {
@@ -292,7 +317,9 @@ public class PrometheusClusterLoadSource
     }
 
     @VisibleForTesting
-    record Vector(Map<String, Double> values, int seriesCount, int seriesWithoutBackend) {}
+    record Vector(Map<String, Sample> values, int seriesCount, int seriesWithoutBackend) {}
+
+    record Sample(double value, long timestampMillis) {}
 
     /**
      * Parses an instant vector response into a value for each {@code backend} label, with the number of
@@ -316,7 +343,7 @@ public class PrometheusClusterLoadSource
                 || !root.path("data").path("result").isArray()) {
             return Optional.empty();
         }
-        Map<String, Double> values = new HashMap<>();
+        Map<String, Sample> values = new HashMap<>();
         Set<String> rejected = new HashSet<>();
         int seriesCount = 0;
         int seriesWithoutBackend = 0;
@@ -328,7 +355,7 @@ public class PrometheusClusterLoadSource
                 continue;
             }
             String backend = backendNode.asText();
-            OptionalDouble value = sampleValue(series.path("value"));
+            Optional<Sample> value = sampleValue(series.path("value"));
             if (value.isEmpty() || values.containsKey(backend) || rejected.contains(backend)) {
                 rejected.add(backend);
                 values.remove(backend);
@@ -339,17 +366,21 @@ public class PrometheusClusterLoadSource
         return Optional.of(new Vector(Map.copyOf(values), seriesCount, seriesWithoutBackend));
     }
 
-    private static OptionalDouble sampleValue(JsonNode value)
+    private static Optional<Sample> sampleValue(JsonNode value)
     {
-        if (!value.isArray() || value.size() != 2 || !value.get(1).isTextual()) {
-            return OptionalDouble.empty();
+        if (!value.isArray() || value.size() != 2 || !value.get(0).isNumber() || !value.get(1).isTextual()) {
+            return Optional.empty();
+        }
+        double timestamp = value.get(0).asDouble();
+        if (!Double.isFinite(timestamp) || timestamp < 0 || timestamp >= Long.MAX_VALUE / 1000.0) {
+            return Optional.empty();
         }
         try {
             double number = Double.parseDouble(value.get(1).asText());
-            return Double.isFinite(number) && number >= 0 ? OptionalDouble.of(number) : OptionalDouble.empty();
+            return Double.isFinite(number) && number >= 0 ? Optional.of(new Sample(number, Math.round(timestamp * 1000))) : Optional.empty();
         }
         catch (NumberFormatException e) {
-            return OptionalDouble.empty();
+            return Optional.empty();
         }
     }
 

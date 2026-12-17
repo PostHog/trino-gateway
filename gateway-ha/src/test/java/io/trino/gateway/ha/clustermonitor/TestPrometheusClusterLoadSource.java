@@ -87,13 +87,17 @@ final class TestPrometheusClusterLoadSource
     {
         MonitorConfiguration configuration = configuration(true);
         configuration.setLoadRawMemoryPressureQuery("raw");
+        configuration.setLoadRawMemoryPressureTimestampQuery("timestamp");
         prometheus.vector("reserved", Map.of("b1", "9500"));
         prometheus.vector("max", Map.of("b1", "10000"));
         prometheus.vector("raw", Map.of("b1", "0.20"));
+        prometheus.vector("timestamp", Map.of("b1", "1700000000"));
         List<ClusterStats> health = List.of(health("b1", TrinoStatus.HEALTHY));
         ClusterStats stats = source(configuration).enrich(health).getFirst();
         assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
         assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
+        assertThat(stats.externalLoad().orElseThrow().rawMemorySample())
+                .contains(new ExternalLoad.RawMemorySample(0.20, 1700000000123L, 1700000000000L));
 
         prometheus.respond("raw", () -> new MockResponse().setResponseCode(503));
         stats = source(configuration).enrich(health).getFirst();
@@ -101,7 +105,10 @@ final class TestPrometheusClusterLoadSource
         assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
 
         configuration.setLoadRawMemoryPressureQuery("");
-        assertThat(BackendLoad.rawMemoryPressure(source(configuration).enrich(health).getFirst())).hasValue(0.95);
+        configuration.setLoadRawMemoryPressureTimestampQuery("");
+        stats = new PrometheusClusterLoadSource(httpClient, configuration, true, true).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
     }
 
     @Test
@@ -111,11 +118,15 @@ final class TestPrometheusClusterLoadSource
         configuration.setLoadQueuedQueriesQuery("");
         configuration.setLoadRunningQueriesQuery("");
         configuration.setLoadRawMemoryPressureQuery("raw");
+        assertThatThrownBy(() -> new PrometheusClusterLoadSource(httpClient, configuration, false, true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("loadRawMemoryPressureTimestampQuery");
+        configuration.setLoadRawMemoryPressureTimestampQuery("timestamp");
         prometheus.vector("raw", Map.of("b1", "0.20"));
+        prometheus.vector("timestamp", Map.of("b1", "1700000000"));
         PrometheusClusterLoadSource source = new PrometheusClusterLoadSource(httpClient, configuration, false, true);
         ClusterStats stats = source.enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
         assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
-        assertThat(prometheus.requestCount()).isEqualTo(1);
+        assertThat(prometheus.requestCount()).isEqualTo(2);
     }
 
     @Test

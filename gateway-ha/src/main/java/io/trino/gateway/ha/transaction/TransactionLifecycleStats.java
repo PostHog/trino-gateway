@@ -13,22 +13,26 @@
  */
 package io.trino.gateway.ha.transaction;
 
+import com.google.common.hash.HashFunction;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.stats.CounterStat;
 import io.trino.gateway.ha.transaction.TransactionStore.Admission;
+import jakarta.annotation.Nullable;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
+import java.security.SecureRandom;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
-import static com.google.common.hash.Hashing.sha256;
+import static com.google.common.hash.Hashing.hmacSha256;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -36,7 +40,7 @@ public final class TransactionLifecycleStats
 {
     private static final Logger log = Logger.get(TransactionLifecycleStats.class);
     private static final long LOG_INTERVAL_NANOS = SECONDS.toNanos(30);
-    private static final int MAX_TENANT_SPILLOVER_COUNTERS = 128;
+    static final int MAX_AFFINITY_TENANTS = 128;
 
     private enum Event
     {
@@ -59,11 +63,14 @@ public final class TransactionLifecycleStats
     private final CounterStat affinityMemoryPressureSpillovers = new CounterStat();
     private final CounterStat affinityUnavailablePrimarySpillovers = new CounterStat();
     private final CounterStat affinityPressuredFallbacks = new CounterStat();
-    private final CounterStat affinityTenantSpilloverOverflow = new CounterStat();
-    private final Map<String, TenantAffinitySpilloverStats> tenantSpillovers = new HashMap<>();
+    private final CounterStat affinityTenantSpilloverEvictions = new CounterStat();
+    private final LinkedHashMap<String, TenantAffinitySpilloverStats> tenantSpillovers = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<String, TenantAffinityActiveClusters> tenantActiveClusters = new HashMap<>();
+    private final HashFunction tenantHash = hmacSha256(new SecureRandom().generateSeed(32));
     private final EnumMap<Event, AtomicLong> lastLogNanos = new EnumMap<>(Event.class);
     private final LongSupplier nanoTime;
-    private MBeanExporter exporter;
+    @Nullable
+    private volatile MBeanExporter exporter;
 
     public TransactionLifecycleStats()
     {
@@ -98,33 +105,94 @@ public final class TransactionLifecycleStats
         }
         if (memoryPressure) {
             affinityMemoryPressureSpillovers.update(1);
+            recordTenantSpillover(tenant);
         }
-        recordTenantSpillover(tenant);
     }
 
     private synchronized void recordTenantSpillover(String tenant)
     {
         TenantAffinitySpilloverStats stats = tenantSpillovers.get(tenant);
         if (stats == null) {
-            if (tenantSpillovers.size() >= MAX_TENANT_SPILLOVER_COUNTERS) {
-                affinityTenantSpilloverOverflow.update(1);
-                return;
+            if (tenantSpillovers.size() >= MAX_AFFINITY_TENANTS) {
+                String oldest = tenantSpillovers.firstEntry().getKey();
+                if (!unexportTenant(oldest, TenantAffinitySpilloverStats.class)) {
+                    return;
+                }
+                tenantSpillovers.remove(oldest);
+                affinityTenantSpilloverEvictions.update(1);
             }
             stats = new TenantAffinitySpilloverStats();
-            if (exporter != null) {
-                try {
-                    exporter.exportWithGeneratedName(
-                            stats,
-                            TenantAffinitySpilloverStats.class,
-                            Map.of("name", "TenantAffinitySpilloverStats", "tenant_hash", sha256().hashString(tenant, UTF_8).toString()));
-                }
-                catch (RuntimeException e) {
-                    log.debug("Could not export a tenant affinity spillover counter");
-                }
-            }
+            exportTenant(tenant, stats, TenantAffinitySpilloverStats.class);
             tenantSpillovers.put(tenant, stats);
         }
         stats.spillovers.update(1);
+    }
+
+    synchronized void updateAffinityActiveClusters(Map<String, Long> clusters)
+    {
+        tenantActiveClusters.entrySet().removeIf(entry -> {
+            if (clusters.containsKey(entry.getKey())) {
+                return false;
+            }
+            entry.getValue().activeClusters = 0;
+            return unexportTenant(entry.getKey(), TenantAffinityActiveClusters.class);
+        });
+        clusters.forEach((tenant, count) -> {
+            TenantAffinityActiveClusters stats = tenantActiveClusters.get(tenant);
+            if (stats != null) {
+                stats.activeClusters = count;
+            }
+            else if (tenantActiveClusters.size() < MAX_AFFINITY_TENANTS) {
+                stats = new TenantAffinityActiveClusters();
+                stats.activeClusters = count;
+                exportTenant(tenant, stats, TenantAffinityActiveClusters.class);
+                tenantActiveClusters.put(tenant, stats);
+            }
+        });
+    }
+
+    private void exportTenant(String tenant, Object stats, Class<?> type)
+    {
+        MBeanExporter current = exporter;
+        if (current != null) {
+            try {
+                current.exportWithGeneratedName(stats, type, tenantProperties(tenant, type));
+            }
+            catch (RuntimeException e) {
+                log.debug(e, "Could not export tenant affinity metrics");
+            }
+        }
+    }
+
+    private boolean unexportTenant(String tenant, Class<?> type)
+    {
+        MBeanExporter current = exporter;
+        if (current != null) {
+            try {
+                current.unexportWithGeneratedName(type, tenantProperties(tenant, type));
+            }
+            catch (RuntimeException e) {
+                log.debug(e, "Could not unexport tenant affinity metrics");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private Map<String, String> tenantProperties(String tenant, Class<?> type)
+    {
+        return Map.of("name", type.getSimpleName(), "tenant_hash", tenantHash.hashString(tenant, UTF_8).toString());
+    }
+
+    public static final class TenantAffinityActiveClusters
+    {
+        private volatile long activeClusters;
+
+        @Managed
+        public long getActiveClusters()
+        {
+            return activeClusters;
+        }
     }
 
     public static final class TenantAffinitySpilloverStats
@@ -169,9 +237,9 @@ public final class TransactionLifecycleStats
 
     @Managed
     @Nested
-    public CounterStat getAffinityTenantSpilloverOverflow()
+    public CounterStat getAffinityTenantSpilloverEvictions()
     {
-        return affinityTenantSpilloverOverflow;
+        return affinityTenantSpilloverEvictions;
     }
 
     void terminalResult(boolean cancellation)

@@ -62,15 +62,17 @@ public final class BackendLoad
     }
 
     /**
-     * A configured raw signal remains unknown when its query fails or omits this backend.
-     * Fall back to standard memory pressure only when there is no dedicated raw query.
+     * External load supplies its dedicated raw sample. The built-in monitors supply their own
+     * reserved-to-maximum memory ratio when an external load source is absent.
      */
     public static OptionalDouble rawMemoryPressure(ClusterStats stats)
     {
-        return stats.externalLoad()
-                .filter(ExternalLoad::rawMemoryPressureConfigured)
-                .map(ExternalLoad::rawMemoryPressure)
-                .orElseGet(() -> memoryPressure(stats));
+        if (stats.externalLoad().isPresent()) {
+            return stats.externalLoad().orElseThrow().rawMemorySample()
+                    .map(sample -> OptionalDouble.of(sample.pressure()))
+                    .orElseGet(OptionalDouble::empty);
+        }
+        return memoryPressure(stats);
     }
 
     private static OptionalDouble memoryPressure(OptionalLong reserved, OptionalLong max)

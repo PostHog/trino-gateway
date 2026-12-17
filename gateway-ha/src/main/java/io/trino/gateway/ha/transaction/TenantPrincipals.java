@@ -56,12 +56,6 @@ public final class TenantPrincipals
     private static final Pattern HOST_LABEL = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?");
     private static final Pattern SERVICE_PRINCIPAL = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?[.]svc_[0-9a-f]{24}");
 
-    static boolean isQualifiedPrincipal(String principal)
-    {
-        int separator = principal.indexOf('.');
-        return separator > 0 && HOST_LABEL.matcher(principal.substring(0, separator)).matches();
-    }
-
     static Optional<String> serviceRoutingAnchor(String principal)
     {
         if (principal.length() <= 92 && SERVICE_PRINCIPAL.matcher(principal).matches()) {

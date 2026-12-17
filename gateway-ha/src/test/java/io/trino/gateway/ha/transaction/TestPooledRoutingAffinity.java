@@ -14,12 +14,17 @@
 package io.trino.gateway.ha.transaction;
 
 import io.trino.gateway.ha.clustermonitor.ClusterStats;
+import io.trino.gateway.ha.clustermonitor.ExternalLoad;
+import io.trino.gateway.ha.clustermonitor.ExternalLoad.RawMemorySample;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.RoutingConfiguration;
 import io.trino.gateway.ha.transaction.PoolStore.Candidate;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -27,8 +32,31 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class TestPooledRoutingAffinity
 {
     private static final List<Candidate> MEMBERS = List.of(candidate("i-1"), candidate("i-2"), candidate("i-3"));
-    private final PooledRoutingAffinity affinity = new PooledRoutingAffinity(new RoutingConfiguration(), 10);
+    private long epochMillis = 1_000_000;
+    private final PooledRoutingAffinity affinity = new PooledRoutingAffinity(new RoutingConfiguration(), 10, () -> epochMillis);
     private long now;
+
+    @Test
+    void fallsBackToRankedActiveMembersWhenNoMemberHasUsableHealth()
+    {
+        var draining = new Candidate("i-3", UUID.randomUUID(), "i-3", "http://i-3.example.test", "r-1", false, false);
+        assertThat(affinity.select("org-42", List.of(MEMBERS.get(1), MEMBERS.getFirst(), draining), _ -> false, now).candidates())
+                .extracting(Candidate::instanceId)
+                .containsExactly("i-1", "i-2");
+    }
+
+    @Test
+    void aSilentMonitorClearsTheLatchedOverload()
+    {
+        observe(95, 20);
+        observe(95, 20);
+        assertHome("i-1");
+        now += 11;
+        observe(95, 20);
+        assertHome("i-3");
+        observe(95, 20);
+        assertHome("i-1");
+    }
 
     @Test
     void requiresFreshConsecutiveSamplesToEnterAndExit()
@@ -88,6 +116,47 @@ final class TestPooledRoutingAffinity
         assertHome("i-1");
         now += 11;
         assertHome("i-3");
+    }
+
+    @Test
+    void usesDistinctScrapesForRecoveryAndDropsASeriesThatStopsScraping()
+    {
+        observeScrape(0.95, ++epochMillis);
+        observeScrape(0.95, ++epochMillis);
+        assertHome("i-1");
+
+        long firstRecovery = ++epochMillis;
+        observeScrape(0.20, firstRecovery);
+        epochMillis++;
+        observeScrape(0.20, firstRecovery);
+        assertHome("i-1");
+        observeScrape(0.20, ++epochMillis);
+        assertHome("i-3");
+
+        observeScrape(0.95, ++epochMillis);
+        long lastHigh = ++epochMillis;
+        observeScrape(0.95, lastHigh);
+        assertHome("i-1");
+        epochMillis += 120_001;
+        observeScrape(0.95, lastHigh);
+        assertHome("i-3");
+        observeScrape(0.95, ++epochMillis);
+        assertHome("i-3");
+    }
+
+    private void observeScrape(double primaryPressure, long primaryScrapeMillis)
+    {
+        var primary = new ExternalLoad(
+                OptionalInt.empty(),
+                OptionalInt.empty(),
+                OptionalLong.empty(),
+                OptionalLong.empty(),
+                OptionalInt.empty(),
+                Optional.of(new RawMemorySample(primaryPressure, epochMillis, primaryScrapeMillis)));
+        affinity.observe(List.of(
+                sample("i-3", -1).toBuilder().externalLoad(Optional.of(primary)).build(),
+                sample("i-1", 20),
+                sample("i-2", 20)), ++now);
     }
 
     private void observe(int primary, int secondary)

@@ -56,6 +56,7 @@ public class MonitorConfiguration
 
     private String loadMaxMemoryQuery = "";
     private String loadRawMemoryPressureQuery = "";
+    private String loadRawMemoryPressureTimestampQuery = "";
 
     private String loadWorkerCountQuery = "";
 
@@ -246,6 +247,16 @@ public class MonitorConfiguration
     public void setLoadRawMemoryPressureQuery(String loadRawMemoryPressureQuery)
     {
         this.loadRawMemoryPressureQuery = loadRawMemoryPressureQuery;
+    }
+
+    public String getLoadRawMemoryPressureTimestampQuery()
+    {
+        return loadRawMemoryPressureTimestampQuery;
+    }
+
+    public void setLoadRawMemoryPressureTimestampQuery(String loadRawMemoryPressureTimestampQuery)
+    {
+        this.loadRawMemoryPressureTimestampQuery = loadRawMemoryPressureTimestampQuery;
     }
 
     public String getLoadWorkerCountQuery()
