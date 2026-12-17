@@ -28,10 +28,12 @@ import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.gateway.ha.clustermonitor.ClusterStats;
 import io.trino.gateway.ha.clustermonitor.ForMonitor;
+import io.trino.gateway.ha.clustermonitor.TrinoClusterStatsObserver;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.PoolLifecycleConfiguration;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
+import io.trino.gateway.ha.config.RoutingConfiguration;
 import io.trino.gateway.ha.config.TransactionAwarenessConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
 import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
@@ -96,6 +98,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 @Singleton
 public class TransactionAwarenessService
+        implements TrinoClusterStatsObserver
 {
     private static final Logger log = Logger.get(TransactionAwarenessService.class);
     private static final long SUPERSEDED_SWEEP_INITIAL_DELAY_SECONDS = 10;
@@ -128,6 +131,8 @@ public class TransactionAwarenessService
     private final PoolStore pools;
     private final PoolLifecycleConfiguration poolConfig;
     private final boolean loadAwarePooledRouting;
+    @Nullable
+    private final PooledRoutingAffinity affinity;
     private final RecentDispatches recentDispatches;
     private final PendingSelections pendingSelections = new PendingSelections();
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
@@ -158,12 +163,14 @@ public class TransactionAwarenessService
         store = new TransactionStore(jdbi);
         pools = new PoolStore(jdbi);
         poolConfig = config.getPool();
-        loadAwarePooledRouting = configuration.getRouting().isLoadAwarePooledRoutingEnabled();
+        RoutingConfiguration routing = configuration.getRouting();
+        loadAwarePooledRouting = routing.isLoadAwarePooledRoutingEnabled();
         Duration taskDelay = configuration.getMonitor() != null && configuration.getMonitor().getTaskDelay() != null
                 ? configuration.getMonitor().getTaskDelay()
                 : new Duration(5, SECONDS);
         long decayTauNanos = Math.max(SECONDS.toNanos(1), Math.min(taskDelay.roundTo(NANOSECONDS), SECONDS.toNanos(15)));
         recentDispatches = new RecentDispatches(decayTauNanos);
+        affinity = routing.isOrgAffinityPooledRoutingEnabled() ? new PooledRoutingAffinity(routing, 2 * taskDelay.roundTo(NANOSECONDS)) : null;
         identity = config.isEnabled() ? new TransactionIdentity(config.getIdentityKey()) : null;
         this.backendManager = backendManager;
         this.httpClient = httpClient;
@@ -172,6 +179,14 @@ public class TransactionAwarenessService
         capacity = config.isEnabled() ? new TransactionRequestCapacity(config, configuration.getRouting().getAsyncTimeout()) : null;
         maintenance = config.isEnabled() ? startSupersededSweep() : null;
         retention = config.isEnabled() && config.getLedgerRetentionDays() > 0 ? startLedgerRetention() : null;
+    }
+
+    @Override
+    public void observe(List<ClusterStats> stats)
+    {
+        if (affinity != null) {
+            affinity.observe(stats, nanoTime.getAsLong());
+        }
     }
 
     // A separate thread, so a long retention run never delays the superseded sweep that releases drain blockers.
@@ -334,7 +349,7 @@ public class TransactionAwarenessService
                         admission = store.admitTransaction(transaction.orElseThrow(), owner, tenantGate(request));
                     }
                     else {
-                        PoolStore.PoolRouting pooled = pools.routing(group);
+                        PoolStore.PoolRouting pooled = affinity == null ? pools.routing(group) : pools.routing(group, true);
                         if (!pooled.pooled()) {
                             throw classifiedRoutingError(503, "ROUTING_STATE_NOT_ACTIVE", "The hostname's pool is not active");
                         }
@@ -456,14 +471,21 @@ public class TransactionAwarenessService
         return classifiedRoutingError(503, "REVISION_NOT_SERVING", "No member runs the pool's canary build yet; the request was not dispatched");
     }
 
-    private List<PoolStore.Candidate> candidates(String group, PoolStore.PoolRouting pooled)
+    private List<PoolStore.Candidate> registeredCandidates(String group, PoolStore.PoolRouting pooled)
     {
         Set<String> registrations = backendManager.getAllBackends().stream()
                 .filter(backend -> group.equals(backend.getRoutingGroup()))
                 .map(ProxyBackendConfiguration::getName)
                 .collect(java.util.stream.Collectors.toSet());
-        List<PoolStore.Candidate> eligible = new ArrayList<>(pooled.candidates().stream()
+        return pooled.candidates().stream()
                 .filter(candidate -> registrations.contains(candidate.backendName()))
+                .toList();
+    }
+
+    private List<PoolStore.Candidate> candidates(String group, PoolStore.PoolRouting pooled)
+    {
+        List<PoolStore.Candidate> eligible = new ArrayList<>(registeredCandidates(group, pooled).stream()
+                .filter(PoolStore.Candidate::active)
                 .toList());
         Random rand = random();
         Collections.shuffle(eligible, rand);
@@ -629,13 +651,31 @@ public class TransactionAwarenessService
         // Deny-only restriction, evaluated inside the admission transaction: it never grants access,
         // and it is not consulted for query result continuations, so already dispatched work stays pinned.
         TransactionStore.TenantGate gate = tenantGate(request);
+        String tenant = null;
+        if (affinity != null) {
+            String principal = gate == null ? null : gate.principal();
+            List<String> tenants = principal == null ? List.of() : store.routingTenants(group, principal);
+            if (tenants.size() > 1 || (tenants.isEmpty() &&
+                    (pooled.tenantAdmissionEnabled() || (principal != null && TenantPrincipals.isQualifiedPrincipal(principal))))) {
+                throw tenantNotAdmittedError();
+            }
+            tenant = tenants.isEmpty() ? null : tenants.getFirst();
+            gate = new TransactionStore.TenantGate(principal, true, tenant);
+        }
         // A canary request names a host one label under a canary domain, and then runs only on the
         // pool's canary build, leads included. It fails instead of falling back to another build: it
         // must know its query ran on the canary. Every other request skips leads, which serve only
-        // canary requests. A pool without a canary treats a canary request like any other. Narrowing
-        // before candidates() orders only the members in scope.
+        // canary requests. A pool without a canary treats a canary request like any other.
         boolean canary = isCanaryRequest(pooled, request);
-        List<PoolStore.Candidate> eligible = candidates(group, laneOf(pooled, canary));
+        PoolStore.PoolRouting lane = laneOf(pooled, canary);
+        PooledRoutingAffinity.Selection selection = affinity == null || tenant == null
+                ? null
+                : affinity.select(
+                tenant,
+                registeredCandidates(group, lane),
+                candidate -> cachedHealth(candidate.backendName()) && !BackendLoad.hasExplicitZeroWorkers(cachedStats(candidate.backendName())),
+                nanoTime.getAsLong());
+        List<PoolStore.Candidate> eligible = selection == null ? candidates(group, lane) : selection.candidates();
         if (eligible.isEmpty()) {
             if (canary) {
                 throw canaryNotServing();
@@ -654,9 +694,19 @@ public class TransactionAwarenessService
                 pendingSelections.increment(candidate.backendName());
             }
             try {
-                Admission admission = store.admitPooledMember(group, candidate.backendName(), owner, gate);
+                Admission admission = selection == null
+                        ? store.admitPooledMember(group, candidate.backendName(), owner, gate)
+                        : store.admitPooledMember(group, candidate.backendName(), owner, gate, candidate.incarnation());
                 if (loadAwarePooledRouting) {
                     recentDispatches.record(admission.backend().name(), nanoTime.getAsLong());
+                }
+                if (selection != null) {
+                    boolean retried = attempts > 1;
+                    lifecycleStats.affinityAdmission(
+                            tenant,
+                            retried || selection.unavailableHome(),
+                            !retried && selection.memorySpillover(),
+                            !retried && selection.pressuredFallback());
                 }
                 return admission;
             }

@@ -49,7 +49,7 @@ def preserve_logs(root):
 
 
 @contextlib.contextmanager
-def local_gateways(form_auth=False, processes=None, server_config=None, pool=None, backend_names=("blue", "green"), database=None):
+def local_gateways(form_auth=False, processes=None, server_config=None, pool=None, backend_names=("blue", "green"), database=None, routing=None):
     """Start independent replicas with hostname-only placement and mandatory pool admission.
 
     Registry entries are active but are not pooled members until explicitly bootstrapped.
@@ -90,6 +90,7 @@ def local_gateways(form_auth=False, processes=None, server_config=None, pool=Non
             }
             if pool is not None:
                 config["transactionAwareness"]["pool"] = pool
+            config["routing"].update(routing or {})
             config["serverConfig"].update(server_config or {})
             if form_auth:
                 auth = Path(__file__).resolve().parents[2] / "gateway-ha/src/test/resources/auth"

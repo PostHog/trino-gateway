@@ -83,6 +83,42 @@ final class TestPrometheusClusterLoadSource
     }
 
     @Test
+    void aConfiguredRawPressureIsIndependentOfLegacyPressureAndRemainsUnknownOnFailure()
+    {
+        MonitorConfiguration configuration = configuration(true);
+        configuration.setLoadRawMemoryPressureQuery("raw");
+        prometheus.vector("reserved", Map.of("b1", "9500"));
+        prometheus.vector("max", Map.of("b1", "10000"));
+        prometheus.vector("raw", Map.of("b1", "0.20"));
+        List<ClusterStats> health = List.of(health("b1", TrinoStatus.HEALTHY));
+        ClusterStats stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
+
+        prometheus.respond("raw", () -> new MockResponse().setResponseCode(503));
+        stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
+
+        configuration.setLoadRawMemoryPressureQuery("");
+        assertThat(BackendLoad.rawMemoryPressure(source(configuration).enrich(health).getFirst())).hasValue(0.95);
+    }
+
+    @Test
+    void affinityCanReadRawPressureWithoutQueueAndRunningQueries()
+    {
+        MonitorConfiguration configuration = configuration(false);
+        configuration.setLoadQueuedQueriesQuery("");
+        configuration.setLoadRunningQueriesQuery("");
+        configuration.setLoadRawMemoryPressureQuery("raw");
+        prometheus.vector("raw", Map.of("b1", "0.20"));
+        PrometheusClusterLoadSource source = new PrometheusClusterLoadSource(httpClient, configuration, false, true);
+        ClusterStats stats = source.enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
+        assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
+        assertThat(prometheus.requestCount()).isEqualTo(1);
+    }
+
+    @Test
     void queryWithLabelReplaceRegexReachesTheServerUnchanged()
     {
         // Regression: in a URL query string, the raw '+' of "(.+)" was decoded as a space by the server.

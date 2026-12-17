@@ -13,14 +13,15 @@
  */
 package io.trino.gateway.ha.clustermonitor;
 
+import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * Load of one backend from an external load source, for load-aware pooled routing only. When it is
- * present, load-aware routing uses only these values, and ignores the load fields of the monitor. An
+ * Load of one backend from an external load source for pooled routing. When it is present,
+ * pooled routing uses only these values, and ignores the load fields of the monitor. An
  * empty value is not known. Other consumers of {@link ClusterStats} do not read it.
  */
 public record ExternalLoad(
@@ -28,7 +29,9 @@ public record ExternalLoad(
         OptionalInt runningQueryCount,
         OptionalLong reservedQueryMemoryBytes,
         OptionalLong maxQueryMemoryBytes,
-        OptionalInt workerCount)
+        OptionalInt workerCount,
+        boolean rawMemoryPressureConfigured,
+        OptionalDouble rawMemoryPressure)
 {
     public ExternalLoad
     {
@@ -37,6 +40,17 @@ public record ExternalLoad(
         requireNonNull(reservedQueryMemoryBytes, "reservedQueryMemoryBytes is null");
         requireNonNull(maxQueryMemoryBytes, "maxQueryMemoryBytes is null");
         requireNonNull(workerCount, "workerCount is null");
+        requireNonNull(rawMemoryPressure, "rawMemoryPressure is null");
+    }
+
+    public ExternalLoad(
+            OptionalInt queuedQueryCount,
+            OptionalInt runningQueryCount,
+            OptionalLong reservedQueryMemoryBytes,
+            OptionalLong maxQueryMemoryBytes,
+            OptionalInt workerCount)
+    {
+        this(queuedQueryCount, runningQueryCount, reservedQueryMemoryBytes, maxQueryMemoryBytes, workerCount, false, OptionalDouble.empty());
     }
 
     public ExternalLoad(
@@ -50,6 +64,11 @@ public record ExternalLoad(
 
     public static ExternalLoad unknown()
     {
-        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.empty());
+        return unknown(false);
+    }
+
+    public static ExternalLoad unknown(boolean rawMemoryPressureConfigured)
+    {
+        return new ExternalLoad(OptionalInt.empty(), OptionalInt.empty(), OptionalLong.empty(), OptionalLong.empty(), OptionalInt.empty(), rawMemoryPressureConfigured, OptionalDouble.empty());
     }
 }

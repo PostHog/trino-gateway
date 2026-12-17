@@ -58,6 +58,10 @@ public class RoutingConfiguration
     // Default false. If true, pooled routing orders eligible members by load (queued queries plus
     // running queries, plus extra weight for memory pressure), after health. See BackendLoad.
     private boolean loadAwarePooledRoutingEnabled;
+    private boolean orgAffinityPooledRoutingEnabled;
+    private double affinityMaxMemoryPressure = 0.85;
+    private double affinityMemoryPressureExit = 0.70;
+    private int affinityMemoryOverloadConsecutiveSamples = 2;
 
     public Duration getAsyncTimeout()
     {
@@ -151,5 +155,55 @@ public class RoutingConfiguration
     public void setLoadAwarePooledRoutingEnabled(boolean loadAwarePooledRoutingEnabled)
     {
         this.loadAwarePooledRoutingEnabled = loadAwarePooledRoutingEnabled;
+    }
+
+    public boolean isOrgAffinityPooledRoutingEnabled()
+    {
+        return orgAffinityPooledRoutingEnabled;
+    }
+
+    public void setOrgAffinityPooledRoutingEnabled(boolean orgAffinityPooledRoutingEnabled)
+    {
+        this.orgAffinityPooledRoutingEnabled = orgAffinityPooledRoutingEnabled;
+    }
+
+    public double getAffinityMaxMemoryPressure()
+    {
+        return affinityMaxMemoryPressure;
+    }
+
+    public void setAffinityMaxMemoryPressure(double affinityMaxMemoryPressure)
+    {
+        this.affinityMaxMemoryPressure = affinityMaxMemoryPressure;
+    }
+
+    public double getAffinityMemoryPressureExit()
+    {
+        return affinityMemoryPressureExit;
+    }
+
+    public void setAffinityMemoryPressureExit(double affinityMemoryPressureExit)
+    {
+        this.affinityMemoryPressureExit = affinityMemoryPressureExit;
+    }
+
+    public int getAffinityMemoryOverloadConsecutiveSamples()
+    {
+        return affinityMemoryOverloadConsecutiveSamples;
+    }
+
+    public void setAffinityMemoryOverloadConsecutiveSamples(int affinityMemoryOverloadConsecutiveSamples)
+    {
+        this.affinityMemoryOverloadConsecutiveSamples = affinityMemoryOverloadConsecutiveSamples;
+    }
+
+    void validateAffinity()
+    {
+        if (!(affinityMemoryPressureExit > 0 && affinityMemoryPressureExit < affinityMaxMemoryPressure && affinityMaxMemoryPressure < 1)) {
+            throw new IllegalArgumentException("Affinity memory thresholds must satisfy 0 < affinityMemoryPressureExit < affinityMaxMemoryPressure < 1");
+        }
+        if (affinityMemoryOverloadConsecutiveSamples < 1) {
+            throw new IllegalArgumentException("affinityMemoryOverloadConsecutiveSamples must be positive");
+        }
     }
 }

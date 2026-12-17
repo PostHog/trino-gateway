@@ -28,13 +28,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
 
 public final class TransactionStore
 {
-    private static final Pattern SERVICE_PRINCIPAL = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?[.]svc_[0-9a-f]{24}");
     static final int QUERY_LOCK_NAMESPACE = 0x54585152;
     private static final int TRANSACTION_LOCK_NAMESPACE = 0x54585452;
     private static final int ADMISSION_BARRIER_NAMESPACE = 0x5458534C;
@@ -148,16 +146,22 @@ public final class TransactionStore
     }
 
     /**
-     * Admits new independent work to one pooled member. The candidate was chosen from an advisory
-     * snapshot, so the member's phase is revalidated here under the pool's share lock: this is the
-     * boundary where eligibility and lifecycle transitions serialize against each other.
-     */
-    /**
      * The one principal a request will be authenticated as, resolved to its tenant through the
      * controller-published mapping in the same transaction as the admission itself. No principal, or a
      * principal the mapping does not name, is refused: the restriction fails closed.
      */
-    public record TenantGate(@Nullable String principal) {}
+    public record TenantGate(@Nullable String principal, boolean verifyAffinityTenant, @Nullable String affinityTenant)
+    {
+        public TenantGate(@Nullable String principal)
+        {
+            this(principal, false, null);
+        }
+    }
+
+    List<String> routingTenants(String poolId, String principal)
+    {
+        return jdbi.withHandle(handle -> tenantBindings(handle, poolId, principal).stream().map(TenantBinding::tenant).toList());
+    }
 
     public Admission admitPooledMember(String poolId, String backendName, String ownerHash)
     {
@@ -166,11 +170,21 @@ public final class TransactionStore
 
     public Admission admitPooledMember(String poolId, String backendName, String ownerHash, @Nullable TenantGate gate)
     {
+        return admitPooledMember(poolId, backendName, ownerHash, gate, null);
+    }
+
+    /**
+     * Admits new work to a member from an advisory snapshot. The pool's share lock serializes
+     * admission with eligibility changes. Affinity also checks the incarnation used in ranking.
+     */
+    Admission admitPooledMember(String poolId, String backendName, String ownerHash, @Nullable TenantGate gate, @Nullable UUID expectedIncarnation)
+    {
         return jdbi.inReadCommittedTransaction(handle -> {
             lockRoute(handle, poolId, false);
             check(isPooledMode(handle, poolId), ErrorCode.CONFLICT, "Routing group is not in pooled mode");
             checkTenantAdmitted(handle, poolId, gate);
             BackendRef backend = shareBackend(handle, backendName);
+            check(expectedIncarnation == null || expectedIncarnation.equals(backend.incarnation()), ErrorCode.CONFLICT, "The selected member was replaced");
             check(poolId.equals(memberPool(handle, backend)), ErrorCode.CONFLICT, "Backend is not a member of this pool");
             check(backend.routingGroup().equals(poolId), ErrorCode.CONFLICT, "Backend belongs to another routing group");
             check(backendState(handle, backend).equals("ACTIVE"), ErrorCode.NOT_ACTIVE, "Member does not accept new statements");
@@ -789,35 +803,46 @@ public final class TransactionStore
     {
         boolean enabled = handle.createQuery("SELECT tenant_admission_enabled FROM pool WHERE pool_id = :pool")
                 .bind("pool", poolId).mapTo(Boolean.class).findOne().orElse(false);
-        if (!enabled) {
+        if (!enabled && (gate == null || !gate.verifyAffinityTenant())) {
             return;
         }
-        check(gate != null && gate.principal() != null, ErrorCode.TENANT_NOT_ADMITTED, "The request presents no credential to restrict");
-        // A service grant uses the already-published root binding; the database name never identifies a tenant by itself.
-        List<String> states = handle.createQuery(
+        @Nullable String principal = gate == null ? null : gate.principal();
+        List<TenantBinding> bindings = principal == null ? List.of() : tenantBindings(handle, poolId, principal);
+        if (gate != null && gate.verifyAffinityTenant()) {
+            // The membership and principal snapshots are advisory. A remapped principal must
+            // obtain a new affinity decision before it can be dispatched as the new tenant.
+            check(gate.affinityTenant() == null
+                            ? bindings.isEmpty()
+                            : bindings.size() == 1 && gate.affinityTenant().equals(bindings.getFirst().tenant()),
+                    ErrorCode.TENANT_NOT_ADMITTED,
+                    "The request's tenant binding changed during routing");
+        }
+        if (enabled) {
+            check(bindings.size() == 1 && bindings.getFirst().state().equals("ADMITTED"), ErrorCode.TENANT_NOT_ADMITTED, "The request's tenant is not admitted");
+        }
+    }
+
+    private record TenantBinding(String tenant, String state) {}
+
+    private static List<TenantBinding> tenantBindings(Handle handle, String poolId, String principal)
+    {
+        // The service routing anchor supplies a tenant lookup key. The original principal is
+        // still the credential sent to the coordinator for authentication.
+        return handle.createQuery(
                         """
                         WITH tenants AS (
                           SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :principal
                           UNION
-                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :serviceRoot
+                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :anchor
                         )
-                        SELECT coalesce(a.state, 'PENDING') AS state
+                        SELECT t.tenant, coalesce(a.state, 'PENDING') AS state
                         FROM tenants t
                         LEFT JOIN pool_tenant_admission a ON a.pool_id = :pool AND a.tenant = t.tenant
                         """)
-                .bind("pool", poolId).bind("principal", gate.principal())
-                .bind("serviceRoot", serviceCredentialRootPrincipal(gate.principal()))
-                .mapTo(String.class).list();
-        check(states.size() == 1 && states.getFirst().equals("ADMITTED"), ErrorCode.TENANT_NOT_ADMITTED, "The request's tenant is not admitted");
-    }
-
-    @Nullable
-    private static String serviceCredentialRootPrincipal(String principal)
-    {
-        if (principal.length() <= 92 && SERVICE_PRINCIPAL.matcher(principal).matches()) {
-            return principal.substring(0, principal.indexOf('.'));
-        }
-        return null;
+                .bind("pool", poolId).bind("principal", principal)
+                .bind("anchor", TenantPrincipals.serviceRoutingAnchor(principal).orElse(null))
+                .map((rs, _) -> new TenantBinding(rs.getString("tenant"), rs.getString("state")))
+                .list();
     }
 
     static boolean isPooledMode(Handle handle, String routingGroup)

@@ -271,7 +271,7 @@ Change the selectors and labels in the example to match your scrape setup.
   memory pressure is unknown.
 - `loadWorkerCountQuery` is optional. When configured, Gateway queries it in
   parallel with the other load queries. Worker counts normalize a health tier
-  only when every reporting member in that tier has a positive worker count; if
+  only when every reporting member in that tier has a positive worker count. If
   the worker query fails or omits any reporting member, query counts remain
   valid and the tier compares all reporting members in consistent raw load
   units. A series value of `0` marks that member unready (infinite load, not
@@ -283,14 +283,67 @@ Change the selectors and labels in the example to match your scrape setup.
 - When the source is set, load-aware routing uses only its values, not the load
   or memory from the monitor. Other features, such as the query count router
   and the UI, still use the values from the monitor.
-- The source is active only when `routing.loadAwarePooledRoutingEnabled` is
-  `true`. Gateway validates the queries when the URL is set. `loadQueryTimeout` must be shorter than `taskDelay`.
+- The source is active when either `routing.loadAwarePooledRoutingEnabled` or
+  `routing.orgAffinityPooledRoutingEnabled` is `true`. Gateway validates the queries when
+  the URL is set. `loadQueryTimeout` must be shorter than `taskDelay`.
 - The source has no authentication. Use it on a trusted network.
 - For a coordinator that reports, data is up to the scrape interval plus
   `taskDelay` old. An instant query returns the last sample within the lookback
   window of the server (5 minutes by default in Prometheus). Gateway does not
   check the sample age. If a coordinator stops reporting, its last value can
   stay for that window.
+
+### Tenant affinity
+
+```yaml
+routing:
+  orgAffinityPooledRoutingEnabled: true  # default false
+  affinityMaxMemoryPressure: 0.85
+  affinityMemoryPressureExit: 0.70
+  affinityMemoryOverloadConsecutiveSamples: 2
+```
+
+Tenant affinity requires transaction awareness and the
+`TRINO_BASIC_PRINCIPAL` tenant identity source. Gateway resolves the same
+qualified Basic principal used for admission to its published tenant ID.
+Service credentials follow their published routing anchor. The coordinator
+still authenticates the forwarded credential. An unmapped qualified login
+receives a Basic challenge. Unbound operational logins follow the existing
+ordering and remain subject to the pool's admission policy.
+
+Gateway ranks healthy, active members with rendezvous hashing over the tenant
+and member instance IDs. An explicit zero-worker observation excludes a member.
+Missing worker counts leave it eligible. Canary requests use the same tenant
+ID and rank only the members in the canary revision. Query continuations and
+statements in an open transaction keep their durable coordinator binding.
+
+The first eligible member is the home. Gateway places the second member first
+only when the home is overloaded and the second member has recovered and
+reports memory below the exit threshold. All other memory conditions keep the
+home first. Availability rejections before dispatch can move down the ranked
+list within `maxPreDispatchCandidates`.
+
+The thresholds must lie strictly between zero and one, with exit below enter.
+Each Gateway enters overload after consecutive monitor refreshes strictly
+above the enter threshold and exits after consecutive refreshes strictly below
+the exit threshold. Missing samples break the streak. A snapshot older than
+twice `monitor.taskDelay` cannot trigger a memory spillover. Gateway replicas
+can converge at different refresh times. Use a monitor interval at least as
+long as the scrape interval so consecutive refreshes can see distinct scrapes.
+
+Set `monitor.loadRawMemoryPressureQuery` to the ratio of reserved query memory
+to maximum query memory, with one series per `backend`. Configure this query
+whenever the legacy memory query incorporates CPU or another load signal.
+If the dedicated query is omitted, affinity uses the standard memory ratio.
+If the dedicated query fails or omits a backend, raw memory is unknown for
+that backend. Queue depth and running query counts do not enter the affinity
+decision.
+
+`TransactionLifecycleStats` exports counters for home hits, memory pressure
+spillovers, unavailable-primary spillovers, and routing back to a pressured
+home when its successor is unsuitable. Each Gateway exports spillover counts
+for up to 128 tenant hashes and aggregates additional tenants in the overflow
+counter.
 
 ### Canary lane
 

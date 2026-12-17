@@ -405,7 +405,13 @@ public final class PoolStore
     /**
      * An eligible routing candidate: ACTIVE in the authoritative store.
      */
-    public record Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead) {}
+    public record Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead, boolean active)
+    {
+        public Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead)
+        {
+            this(backendName, incarnation, instanceId, url, configRevision, lead, true);
+        }
+    }
 
     // ------------------------------------------------------------------------------------------------
     // Pool configuration
@@ -1351,22 +1357,30 @@ public final class PoolStore
      */
     public PoolRouting routing(String poolId)
     {
+        return routing(poolId, false);
+    }
+
+    PoolRouting routing(String poolId, boolean includeUnavailable)
+    {
         return jdbi.withHandle(handle -> {
             List<Candidate> candidates = new ArrayList<>();
             boolean[] pooled = {false};
+            boolean[] tenantAdmissionEnabled = {false};
             String[] canaryRevision = {""};
             handle.createQuery(
                             """
-                            SELECT p.api_mode, p.canary_revision,
-                              b.current_name, b.incarnation, b.instance_id, b.backend_url, b.config_revision, b.lead
+                            SELECT p.api_mode, p.canary_revision, p.tenant_admission_enabled,
+                              b.current_name, b.incarnation, b.instance_id, b.backend_url, b.config_revision, b.lead, b.state
                             FROM pool p
                             LEFT JOIN transaction_backend b
-                              ON b.pool_id = p.pool_id AND b.state = 'ACTIVE' AND b.current_name IS NOT NULL
+                              ON b.pool_id = p.pool_id AND b.current_name IS NOT NULL
+                              AND (b.state = 'ACTIVE' OR (:includeUnavailable AND b.state IN ('DRAINING', 'SUSPECT')))
                             WHERE p.pool_id = :pool
-                            """).bind("pool", poolId)
+                            """).bind("pool", poolId).bind("includeUnavailable", includeUnavailable)
                     .map((rs, _) -> {
                         // Every row repeats the pool columns.
                         pooled[0] = "POOLED".equals(rs.getString("api_mode"));
+                        tenantAdmissionEnabled[0] = rs.getBoolean("tenant_admission_enabled");
                         canaryRevision[0] = rs.getString("canary_revision");
                         String name = rs.getString("current_name");
                         return name == null
@@ -1377,28 +1391,34 @@ public final class PoolStore
                                 rs.getString("instance_id"),
                                 rs.getString("backend_url"),
                                 Objects.requireNonNullElse(rs.getString("config_revision"), ""),
-                                rs.getBoolean("lead")));
+                                rs.getBoolean("lead"),
+                                "ACTIVE".equals(rs.getString("state"))));
                     })
                     .forEach(candidate -> candidate.ifPresent(candidates::add));
             if (!pooled[0]) {
                 return new PoolRouting(false, List.of(), "");
             }
-            return new PoolRouting(true, List.copyOf(candidates), canaryRevision[0]);
+            return new PoolRouting(true, List.copyOf(candidates), canaryRevision[0], tenantAdmissionEnabled[0]);
         });
     }
 
     /**
-     * An advisory routing snapshot: pool mode, the members that were ACTIVE when it was read, and the
-     * canary build of the pool.
+     * An advisory routing snapshot with the pool mode, candidates, and canary revision. Affinity
+     * snapshots also include draining and suspect members to identify unavailable homes in metrics.
      */
-    public record PoolRouting(boolean pooled, List<Candidate> candidates, String canaryRevision)
+    public record PoolRouting(boolean pooled, List<Candidate> candidates, String canaryRevision, boolean tenantAdmissionEnabled)
     {
+        public PoolRouting(boolean pooled, List<Candidate> candidates, String canaryRevision)
+        {
+            this(pooled, candidates, canaryRevision, false);
+        }
+
         /**
          * The same snapshot with only the members that run this revision, leads included.
          */
         public PoolRouting onRevision(String revision)
         {
-            return new PoolRouting(pooled, candidates.stream().filter(candidate -> candidate.configRevision().equals(revision)).toList(), canaryRevision);
+            return new PoolRouting(pooled, candidates.stream().filter(candidate -> candidate.configRevision().equals(revision)).toList(), canaryRevision, tenantAdmissionEnabled);
         }
 
         /**
@@ -1406,7 +1426,7 @@ public final class PoolStore
          */
         public PoolRouting withoutLeads()
         {
-            return new PoolRouting(pooled, candidates.stream().filter(candidate -> !candidate.lead()).toList(), canaryRevision);
+            return new PoolRouting(pooled, candidates.stream().filter(candidate -> !candidate.lead()).toList(), canaryRevision, tenantAdmissionEnabled);
         }
     }
 

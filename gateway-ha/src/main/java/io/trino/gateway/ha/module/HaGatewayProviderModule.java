@@ -67,6 +67,7 @@ import io.trino.gateway.ha.security.NoopFilter;
 import io.trino.gateway.ha.security.ResourceSecurityDynamicFeature;
 import io.trino.gateway.ha.security.util.Authorizer;
 import io.trino.gateway.ha.security.util.ChainedAuthFilter;
+import io.trino.gateway.ha.transaction.TransactionAwarenessService;
 import jakarta.ws.rs.container.ContainerRequestFilter;
 import org.jdbi.v3.core.Jdbi;
 import org.jdbi.v3.sqlobject.SqlObjectPlugin;
@@ -98,6 +99,7 @@ public class HaGatewayProviderModule
         Multibinder<TrinoClusterStatsObserver> observers = newSetBinder(binder(), TrinoClusterStatsObserver.class);
         observers.addBinding().to(HealthCheckObserver.class).in(Scopes.SINGLETON);
         observers.addBinding().to(ClusterStatsObserver.class).in(Scopes.SINGLETON);
+        observers.addBinding().to(TransactionAwarenessService.class);
 
         if (configuration.getAuthentication() != null) {
             binder().bind(ContainerRequestFilter.class).to(ChainedAuthFilter.class).in(Scopes.SINGLETON);
@@ -218,7 +220,11 @@ public class HaGatewayProviderModule
     @Singleton
     public static PrometheusClusterLoadSource getPrometheusClusterLoadSource(@ForMonitor HttpClient httpClient, HaGatewayConfiguration configuration)
     {
-        return new PrometheusClusterLoadSource(httpClient, configuration.getMonitor(), configuration.getRouting().isLoadAwarePooledRoutingEnabled());
+        return new PrometheusClusterLoadSource(
+                httpClient,
+                configuration.getMonitor(),
+                configuration.getRouting().isLoadAwarePooledRoutingEnabled(),
+                configuration.getRouting().isOrgAffinityPooledRoutingEnabled());
     }
 
     @Provides
@@ -237,7 +243,10 @@ public class HaGatewayProviderModule
             case INFO_API -> new ClusterStatsInfoApiMonitor(httpClient, configuration.getMonitor());
             case UI_API -> new ClusterStatsHttpMonitor(configuration.getBackendState());
             case JDBC -> new ClusterStatsJdbcMonitor(configuration.getBackendState(), configuration.getMonitor());
-            case JMX -> new ClusterStatsJmxMonitor(httpClient, configuration.getBackendState(), configuration.getRouting().isLoadAwarePooledRoutingEnabled());
+            case JMX -> new ClusterStatsJmxMonitor(
+                    httpClient,
+                    configuration.getBackendState(),
+                    configuration.getRouting().isLoadAwarePooledRoutingEnabled() || configuration.getRouting().isOrgAffinityPooledRoutingEnabled());
             case METRICS -> new ClusterStatsMetricsMonitor(httpClient, configuration.getBackendState(), configuration.getMonitor());
             case NOOP -> new NoopClusterStatsMonitor();
         };

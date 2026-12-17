@@ -61,6 +61,18 @@ public final class BackendLoad
         return memoryPressure(stats.reservedQueryMemoryBytes(), stats.maxQueryMemoryBytes());
     }
 
+    /**
+     * A configured raw signal remains unknown when its query fails or omits this backend.
+     * Fall back to standard memory pressure only when there is no dedicated raw query.
+     */
+    public static OptionalDouble rawMemoryPressure(ClusterStats stats)
+    {
+        return stats.externalLoad()
+                .filter(ExternalLoad::rawMemoryPressureConfigured)
+                .map(ExternalLoad::rawMemoryPressure)
+                .orElseGet(() -> memoryPressure(stats));
+    }
+
     private static OptionalDouble memoryPressure(OptionalLong reserved, OptionalLong max)
     {
         if (reserved.isEmpty() || max.isEmpty() || max.orElseThrow() <= 0) {

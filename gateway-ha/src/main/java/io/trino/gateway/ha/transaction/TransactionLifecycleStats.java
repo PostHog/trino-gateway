@@ -13,23 +13,30 @@
  */
 package io.trino.gateway.ha.transaction;
 
+import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.stats.CounterStat;
 import io.trino.gateway.ha.transaction.TransactionStore.Admission;
+import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
+import static com.google.common.hash.Hashing.sha256;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class TransactionLifecycleStats
 {
     private static final Logger log = Logger.get(TransactionLifecycleStats.class);
     private static final long LOG_INTERVAL_NANOS = SECONDS.toNanos(30);
+    private static final int MAX_TENANT_SPILLOVER_COUNTERS = 128;
 
     private enum Event
     {
@@ -48,8 +55,15 @@ public final class TransactionLifecycleStats
     private final CounterStat blockedDrainObservations = new CounterStat();
     private final CounterStat ledgerRowsDeleted = new CounterStat();
     private final CounterStat ledgerRetentionFailures = new CounterStat();
+    private final CounterStat affinityHomeHits = new CounterStat();
+    private final CounterStat affinityMemoryPressureSpillovers = new CounterStat();
+    private final CounterStat affinityUnavailablePrimarySpillovers = new CounterStat();
+    private final CounterStat affinityPressuredFallbacks = new CounterStat();
+    private final CounterStat affinityTenantSpilloverOverflow = new CounterStat();
+    private final Map<String, TenantAffinitySpilloverStats> tenantSpillovers = new HashMap<>();
     private final EnumMap<Event, AtomicLong> lastLogNanos = new EnumMap<>(Event.class);
     private final LongSupplier nanoTime;
+    private MBeanExporter exporter;
 
     public TransactionLifecycleStats()
     {
@@ -62,6 +76,102 @@ public final class TransactionLifecycleStats
         for (Event event : Event.values()) {
             lastLogNanos.put(event, new AtomicLong(Long.MIN_VALUE));
         }
+    }
+
+    @Inject
+    void setExporter(MBeanExporter exporter)
+    {
+        this.exporter = exporter;
+    }
+
+    void affinityAdmission(String tenant, boolean unavailablePrimary, boolean memoryPressure, boolean pressuredFallback)
+    {
+        if (pressuredFallback) {
+            affinityPressuredFallbacks.update(1);
+        }
+        if (!unavailablePrimary && !memoryPressure) {
+            affinityHomeHits.update(1);
+            return;
+        }
+        if (unavailablePrimary) {
+            affinityUnavailablePrimarySpillovers.update(1);
+        }
+        if (memoryPressure) {
+            affinityMemoryPressureSpillovers.update(1);
+        }
+        recordTenantSpillover(tenant);
+    }
+
+    private synchronized void recordTenantSpillover(String tenant)
+    {
+        TenantAffinitySpilloverStats stats = tenantSpillovers.get(tenant);
+        if (stats == null) {
+            if (tenantSpillovers.size() >= MAX_TENANT_SPILLOVER_COUNTERS) {
+                affinityTenantSpilloverOverflow.update(1);
+                return;
+            }
+            stats = new TenantAffinitySpilloverStats();
+            if (exporter != null) {
+                try {
+                    exporter.exportWithGeneratedName(
+                            stats,
+                            TenantAffinitySpilloverStats.class,
+                            Map.of("name", "TenantAffinitySpilloverStats", "tenant_hash", sha256().hashString(tenant, UTF_8).toString()));
+                }
+                catch (RuntimeException e) {
+                    log.debug("Could not export a tenant affinity spillover counter");
+                }
+            }
+            tenantSpillovers.put(tenant, stats);
+        }
+        stats.spillovers.update(1);
+    }
+
+    public static final class TenantAffinitySpilloverStats
+    {
+        private final CounterStat spillovers = new CounterStat();
+
+        @Managed
+        @Nested
+        public CounterStat getSpillovers()
+        {
+            return spillovers;
+        }
+    }
+
+    @Managed
+    @Nested
+    public CounterStat getAffinityHomeHits()
+    {
+        return affinityHomeHits;
+    }
+
+    @Managed
+    @Nested
+    public CounterStat getAffinityMemoryPressureSpillovers()
+    {
+        return affinityMemoryPressureSpillovers;
+    }
+
+    @Managed
+    @Nested
+    public CounterStat getAffinityUnavailablePrimarySpillovers()
+    {
+        return affinityUnavailablePrimarySpillovers;
+    }
+
+    @Managed
+    @Nested
+    public CounterStat getAffinityPressuredFallbacks()
+    {
+        return affinityPressuredFallbacks;
+    }
+
+    @Managed
+    @Nested
+    public CounterStat getAffinityTenantSpilloverOverflow()
+    {
+        return affinityTenantSpilloverOverflow;
     }
 
     void terminalResult(boolean cancellation)

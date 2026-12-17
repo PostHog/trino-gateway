@@ -51,7 +51,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Optional load source for load-aware pooled routing. It reads queued queries, running queries, and
+ * Optional load source for pooled routing. It reads queued queries, running queries, and
  * query memory for all backends from a Prometheus-compatible HTTP API, and writes them into
  * {@link ClusterStats#externalLoad()} of each backend. It never changes the health status or the load
  * fields of the monitor, so other consumers of the statistics see no change.
@@ -81,6 +81,7 @@ public class PrometheusClusterLoadSource
     private final String runningQueriesQuery;
     private final Optional<String> reservedMemoryQuery;
     private final Optional<String> maxMemoryQuery;
+    private final Optional<String> rawMemoryPressureQuery;
     private final Optional<String> workerCountQuery;
     private final Duration timeout;
     private final AtomicLong lastWarnNanos = new AtomicLong(System.nanoTime() - WARN_INTERVAL_NANOS);
@@ -96,12 +97,18 @@ public class PrometheusClusterLoadSource
      */
     public PrometheusClusterLoadSource(HttpClient httpClient, MonitorConfiguration configuration, boolean loadAwareRoutingEnabled)
     {
+        this(httpClient, configuration, loadAwareRoutingEnabled, false);
+    }
+
+    public PrometheusClusterLoadSource(HttpClient httpClient, MonitorConfiguration configuration, boolean loadAwareRoutingEnabled, boolean affinityEnabled)
+    {
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         String url = nullToEmpty(configuration.getLoadPrometheusUrl());
         queuedQueriesQuery = nullToEmpty(configuration.getLoadQueuedQueriesQuery());
         runningQueriesQuery = nullToEmpty(configuration.getLoadRunningQueriesQuery());
         reservedMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadReservedMemoryQuery())).filter(query -> !query.isEmpty());
         maxMemoryQuery = Optional.of(nullToEmpty(configuration.getLoadMaxMemoryQuery())).filter(query -> !query.isEmpty());
+        rawMemoryPressureQuery = Optional.of(nullToEmpty(configuration.getLoadRawMemoryPressureQuery())).filter(query -> !query.isEmpty());
         workerCountQuery = Optional.of(nullToEmpty(configuration.getLoadWorkerCountQuery())).filter(query -> !query.isEmpty());
         if (url.isEmpty()) {
             timeout = null;
@@ -109,7 +116,8 @@ public class PrometheusClusterLoadSource
             return;
         }
         timeout = requireNonNull(configuration.getLoadQueryTimeout(), "loadQueryTimeout is null");
-        if (queuedQueriesQuery.isEmpty() || runningQueriesQuery.isEmpty()) {
+        if (queuedQueriesQuery.isEmpty() != runningQueriesQuery.isEmpty() ||
+                (queuedQueriesQuery.isEmpty() && (loadAwareRoutingEnabled || !affinityEnabled))) {
             throw new IllegalArgumentException("loadQueuedQueriesQuery and loadRunningQueriesQuery are required when loadPrometheusUrl is set");
         }
         if (reservedMemoryQuery.isPresent() != maxMemoryQuery.isPresent()) {
@@ -119,7 +127,9 @@ public class PrometheusClusterLoadSource
         if (timeout.compareTo(configuration.getTaskDelay()) >= 0) {
             throw new IllegalArgumentException("loadQueryTimeout must be shorter than taskDelay");
         }
-        queryUri = loadAwareRoutingEnabled ? Optional.of(uriBuilderFrom(URI.create(url)).appendPath("/api/v1/query").build()) : Optional.empty();
+        queryUri = loadAwareRoutingEnabled || affinityEnabled
+                ? Optional.of(uriBuilderFrom(URI.create(url)).appendPath("/api/v1/query").build())
+                : Optional.empty();
     }
 
     public boolean isEnabled()
@@ -144,25 +154,28 @@ public class PrometheusClusterLoadSource
             Optional<Map<String, Double>> reservedValues;
             Optional<Map<String, Double>> maxValues;
             Optional<Map<String, Double>> workerValues;
+            Optional<Map<String, Double>> rawPressureValues;
             try {
-                HttpResponseFuture<StringResponse> queued = send(queuedQueriesQuery, sent);
-                HttpResponseFuture<StringResponse> running = send(runningQueriesQuery, sent);
+                HttpResponseFuture<StringResponse> queued = queuedQueriesQuery.isEmpty() ? null : send(queuedQueriesQuery, sent);
+                HttpResponseFuture<StringResponse> running = runningQueriesQuery.isEmpty() ? null : send(runningQueriesQuery, sent);
                 Optional<HttpResponseFuture<StringResponse>> reserved = reservedMemoryQuery.map(query -> send(query, sent));
                 Optional<HttpResponseFuture<StringResponse>> max = maxMemoryQuery.map(query -> send(query, sent));
                 Optional<HttpResponseFuture<StringResponse>> workers = workerCountQuery.map(query -> send(query, sent));
+                Optional<HttpResponseFuture<StringResponse>> rawPressure = rawMemoryPressureQuery.map(query -> send(query, sent));
                 long deadline = System.nanoTime() + timeout.roundTo(TimeUnit.NANOSECONDS);
-                queuedValues = await(queued, deadline, "queued queries");
-                runningValues = await(running, deadline, "running queries");
+                queuedValues = queued == null ? Map.of() : await(queued, deadline, "queued queries");
+                runningValues = running == null ? Map.of() : await(running, deadline, "running queries");
                 reservedValues = reserved.map(future -> await(future, deadline, "reserved memory"));
                 maxValues = max.map(future -> await(future, deadline, "maximum memory"));
                 workerValues = workers.map(future -> await(future, deadline, "worker count"));
+                rawPressureValues = rawPressure.map(future -> await(future, deadline, "raw memory pressure"));
             }
             finally {
                 sent.forEach(future -> future.cancel(true));
             }
             List<ClusterStats> enriched = new ArrayList<>(stats.size());
             for (ClusterStats clusterStats : stats) {
-                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues, workerValues));
+                enriched.add(merge(clusterStats, queuedValues, runningValues, reservedValues, maxValues, workerValues, rawPressureValues));
             }
             // A query that returned no usable series has already logged its own reason.
             if (!queuedValues.isEmpty() && !runningValues.isEmpty() && !enriched.isEmpty()
@@ -180,7 +193,7 @@ public class PrometheusClusterLoadSource
             try {
                 List<ClusterStats> unknown = new ArrayList<>(stats.size());
                 for (ClusterStats clusterStats : stats) {
-                    unknown.add(clusterStats.toBuilder().externalLoad(Optional.of(ExternalLoad.unknown())).build());
+                    unknown.add(clusterStats.toBuilder().externalLoad(Optional.of(ExternalLoad.unknown(rawMemoryPressureQuery.isPresent()))).build());
                 }
                 return unknown;
             }
@@ -196,7 +209,8 @@ public class PrometheusClusterLoadSource
             Map<String, Double> running,
             Optional<Map<String, Double>> reserved,
             Optional<Map<String, Double>> max,
-            Optional<Map<String, Double>> workers)
+            Optional<Map<String, Double>> workers,
+            Optional<Map<String, Double>> rawPressure)
     {
         String backend = stats.clusterId();
         Double queuedValue = queued.get(backend);
@@ -206,12 +220,15 @@ public class PrometheusClusterLoadSource
         Double maxValue = max.map(values -> values.get(backend)).orElse(null);
         boolean memoryKnown = reservedValue != null && maxValue != null;
         Double workerValue = workers.map(values -> values.get(backend)).orElse(null);
+        Double rawPressureValue = rawPressure.map(values -> values.get(backend)).orElse(null);
         ExternalLoad load = new ExternalLoad(
                 countsKnown ? OptionalInt.of(toCount(queuedValue)) : OptionalInt.empty(),
                 countsKnown ? OptionalInt.of(toCount(runningValue)) : OptionalInt.empty(),
                 memoryKnown ? OptionalLong.of(toBytes(reservedValue)) : OptionalLong.empty(),
                 memoryKnown ? OptionalLong.of(toBytes(maxValue)) : OptionalLong.empty(),
-                workerValue != null ? OptionalInt.of(toCount(workerValue)) : OptionalInt.empty());
+                workerValue != null ? OptionalInt.of(toCount(workerValue)) : OptionalInt.empty(),
+                rawPressure.isPresent(),
+                rawPressureValue != null ? OptionalDouble.of(Math.min(1, rawPressureValue)) : OptionalDouble.empty());
         return stats.toBuilder().externalLoad(Optional.of(load)).build();
     }
 

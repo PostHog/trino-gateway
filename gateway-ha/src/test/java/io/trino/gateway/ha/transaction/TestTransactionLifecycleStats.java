@@ -21,12 +21,15 @@ import org.weakref.jmx.MBeanExporter;
 import javax.management.MBeanServerFactory;
 import javax.management.ObjectName;
 
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 
+import static com.google.common.hash.Hashing.sha256;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -94,6 +97,31 @@ class TestTransactionLifecycleStats
         finally {
             exporter.unexport(name);
         }
+    }
+
+    @Test
+    void exportsBoundedTenantAffinityCountersAndTracksEachSpillOnce()
+            throws Exception
+    {
+        var server = MBeanServerFactory.newMBeanServer();
+        var stats = new TransactionLifecycleStats();
+        stats.setExporter(new MBeanExporter(server));
+        stats.affinityAdmission("tenant-0", false, false, true);
+        stats.affinityAdmission("tenant-0", true, true, false);
+        for (int index = 0; index < 129; index++) {
+            stats.affinityAdmission("tenant-" + index, false, true, false);
+        }
+
+        assertThat(stats.getAffinityHomeHits().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityUnavailablePrimarySpillovers().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityMemoryPressureSpillovers().getTotalCount()).isEqualTo(130);
+        assertThat(stats.getAffinityPressuredFallbacks().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityTenantSpilloverOverflow().getTotalCount()).isEqualTo(1);
+        Set<ObjectName> names = server.queryNames(new ObjectName("io.trino.gateway.ha.transaction:tenant_hash=*,*"), null);
+        assertThat(names).hasSize(128);
+        String tenantHash = sha256().hashString("tenant-0", UTF_8).toString();
+        ObjectName tenant = names.stream().filter(name -> tenantHash.equals(name.getKeyProperty("tenant_hash"))).findFirst().orElseThrow();
+        assertThat(server.getAttribute(tenant, "Spillovers.TotalCount")).isEqualTo(2L);
     }
 
     static final class CapturedLogs
