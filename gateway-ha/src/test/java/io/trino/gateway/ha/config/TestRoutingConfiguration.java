@@ -16,6 +16,8 @@ package io.trino.gateway.ha.config;
 import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
+import java.util.Set;
+
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -46,6 +48,16 @@ final class TestRoutingConfiguration
         routing.setAffinityMaxMemoryPressure(0.8);
         routing.setAffinityMemoryOverloadConsecutiveSamples(0);
         assertThatThrownBy(routing::validateAffinity).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void nullAffinityOperationalPrincipalsAreEmpty()
+    {
+        RoutingConfiguration routing = new RoutingConfiguration();
+        routing.setAffinityUnmappedOperationalPrincipals(Set.of("operations"));
+        assertThat(routing.getAffinityUnmappedOperationalPrincipals()).containsExactly("operations");
+        routing.setAffinityUnmappedOperationalPrincipals(null);
+        assertThat(routing.getAffinityUnmappedOperationalPrincipals()).isEmpty();
     }
 
     @Test

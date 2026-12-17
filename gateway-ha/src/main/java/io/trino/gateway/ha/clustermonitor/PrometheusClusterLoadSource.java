@@ -27,6 +27,7 @@ import io.trino.gateway.ha.clustermonitor.ExternalLoad.RawMemorySample;
 import io.trino.gateway.ha.config.MonitorConfiguration;
 import jakarta.annotation.Nullable;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -168,7 +169,7 @@ public class PrometheusClusterLoadSource
                 HttpResponseFuture<StringResponse> reserved = reservedMemoryQuery.map(query -> send(query, sent, "")).orElse(null);
                 HttpResponseFuture<StringResponse> max = maxMemoryQuery.map(query -> send(query, sent, "")).orElse(null);
                 HttpResponseFuture<StringResponse> workers = workerCountQuery.map(query -> send(query, sent, "")).orElse(null);
-                String evaluationTime = "&time=" + System.currentTimeMillis() / 1000.0;
+                String evaluationTime = "&time=" + BigDecimal.valueOf(System.currentTimeMillis(), 3).toPlainString();
                 HttpResponseFuture<StringResponse> rawPressure = rawMemoryPressureQuery.map(query -> send(query, sent, evaluationTime)).orElse(null);
                 HttpResponseFuture<StringResponse> rawTimestamp = rawMemoryPressureTimestampQuery.map(query -> send(query, sent, evaluationTime)).orElse(null);
                 long deadline = System.nanoTime() + timeout.roundTo(TimeUnit.NANOSECONDS);

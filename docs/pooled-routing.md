@@ -347,9 +347,10 @@ scrape timestamp of the inputs to that ratio, in epoch seconds. Use
 return one series per `backend`. Gateway evaluates them at the same time and
 counts each strictly newer scrape once. Scrapes older than two minutes expire.
 If either series is absent, or if both queries are omitted, there is no
-Prometheus-based memory spillover for that backend. Built-in monitors still
-use their own reserved-to-maximum memory ratio. Queue depth and running
-query counts never enter the tenant affinity decision.
+Prometheus-based memory spillover for that backend. Built-in monitors supply
+their own reserved-to-maximum memory ratio only when no external Prometheus
+load source is configured. Queue depth and running query counts never enter
+the tenant affinity decision.
 
 `TransactionLifecycleStats` exports counters for home hits, memory pressure
 spillovers, unavailable-primary spillovers, and routing back to a pressured

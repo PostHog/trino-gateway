@@ -14,6 +14,7 @@
 package io.trino.gateway.ha.config;
 
 import io.airlift.units.Duration;
+import jakarta.annotation.Nullable;
 
 import java.util.Map;
 import java.util.Set;
@@ -174,9 +175,9 @@ public class RoutingConfiguration
         return affinityUnmappedOperationalPrincipals;
     }
 
-    public void setAffinityUnmappedOperationalPrincipals(Set<String> affinityUnmappedOperationalPrincipals)
+    public void setAffinityUnmappedOperationalPrincipals(@Nullable Set<String> affinityUnmappedOperationalPrincipals)
     {
-        this.affinityUnmappedOperationalPrincipals = Set.copyOf(affinityUnmappedOperationalPrincipals);
+        this.affinityUnmappedOperationalPrincipals = affinityUnmappedOperationalPrincipals == null ? Set.of() : Set.copyOf(affinityUnmappedOperationalPrincipals);
     }
 
     public double getAffinityMaxMemoryPressure()

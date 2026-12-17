@@ -29,6 +29,8 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Fake Prometheus HTTP API. Each query name maps to a response. Unknown queries return an empty vector.
@@ -112,6 +114,12 @@ public final class FakePrometheus
     public int requestCount()
     {
         return requests.get();
+    }
+
+    String takeRequestBody()
+            throws InterruptedException
+    {
+        return requireNonNull(server.takeRequest(1, SECONDS), "expected a Prometheus request").getUtf8Body();
     }
 
     public static MockResponse vectorResponse(Map<String, String> valueByBackend)

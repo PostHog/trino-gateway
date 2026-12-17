@@ -113,6 +113,7 @@ final class TestPrometheusClusterLoadSource
 
     @Test
     void affinityCanReadRawPressureWithoutQueueAndRunningQueries()
+            throws InterruptedException
     {
         MonitorConfiguration configuration = configuration(false);
         configuration.setLoadQueuedQueriesQuery("");
@@ -127,6 +128,11 @@ final class TestPrometheusClusterLoadSource
         ClusterStats stats = source.enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
         assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
         assertThat(prometheus.requestCount()).isEqualTo(2);
+        String first = prometheus.takeRequestBody();
+        String second = prometheus.takeRequestBody();
+        assertThat(first).matches("query=(raw|timestamp)&time=[0-9]+\\.[0-9]{3}");
+        assertThat(second).matches("query=(raw|timestamp)&time=[0-9]+\\.[0-9]{3}")
+                .endsWith(first.substring(first.indexOf("&time=")));
     }
 
     @Test
