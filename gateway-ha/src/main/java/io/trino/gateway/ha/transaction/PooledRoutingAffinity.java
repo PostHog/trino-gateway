@@ -35,16 +35,15 @@ import java.util.function.Predicate;
 import static com.google.common.hash.Hashing.sha256;
 import static io.trino.gateway.ha.transaction.PoolStore.trimSlashes;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 final class PooledRoutingAffinity
 {
-    private static final long MAX_SCRAPE_AGE_MILLIS = MINUTES.toMillis(2);
-
     private final double enter;
     private final double exit;
     private final int consecutiveSamples;
     private final long maxSampleAgeNanos;
+    private final long maxScrapeAgeMillis;
     private final LongSupplier epochMillis;
     private volatile Snapshot snapshot = new Snapshot(0, Map.of());
 
@@ -60,23 +59,34 @@ final class PooledRoutingAffinity
         exit = configuration.getAffinityMemoryPressureExit();
         consecutiveSamples = configuration.getAffinityMemoryOverloadConsecutiveSamples();
         this.maxSampleAgeNanos = maxSampleAgeNanos;
+        maxScrapeAgeMillis = Math.max(120_000, NANOSECONDS.toMillis(maxSampleAgeNanos) + 90_000);
     }
 
     // Requests read immutable snapshots. A poll can update health without contributing a new scrape.
-    synchronized void observe(List<ClusterStats> stats, long now)
+    synchronized Observation observe(List<ClusterStats> stats, long now)
     {
         Snapshot previous = snapshot;
         long wallTime = epochMillis.getAsLong();
         Map<String, MemorySample> next = new HashMap<>();
+        int missingSamples = 0;
+        int latchedMembers = 0;
         for (ClusterStats backend : stats) {
             String url = normalizeUrl(backend.proxyTo());
             MemorySample last = previous.samples().get(backend.clusterId());
             if (last != null && (!Objects.equals(last.url(), url) || !isFresh(previous, now) || !isFresh(last, now, wallTime))) {
                 last = null;
             }
-            next.put(backend.clusterId(), advance(backend, url, last, now, wallTime));
+            MemorySample sample = advance(backend, url, last, now, wallTime);
+            if (backend.trinoStatus() == TrinoStatus.HEALTHY && sample.pressure().isEmpty()) {
+                missingSamples++;
+            }
+            if (sample.overloaded()) {
+                latchedMembers++;
+            }
+            next.put(backend.clusterId(), sample);
         }
         snapshot = new Snapshot(now, Map.copyOf(next));
+        return new Observation(missingSamples, latchedMembers);
     }
 
     private MemorySample advance(ClusterStats backend, @Nullable String url, @Nullable MemorySample last, long now, long wallTime)
@@ -105,8 +115,8 @@ final class PooledRoutingAffinity
 
     Selection select(String tenant, List<Candidate> candidates, Predicate<Candidate> available, long now)
     {
-        List<ScoredCandidate> active = new ArrayList<>();
         List<ScoredCandidate> healthy = new ArrayList<>();
+        List<ScoredCandidate> retryFallbacks = new ArrayList<>();
         ScoredCandidate home = null;
         for (Candidate candidate : candidates) {
             ScoredCandidate scored = new ScoredCandidate(candidate, score(tenant, candidate.instanceId()));
@@ -114,32 +124,41 @@ final class PooledRoutingAffinity
                 home = scored;
             }
             if (candidate.active()) {
-                active.add(scored);
                 if (available.test(candidate)) {
                     healthy.add(scored);
                 }
+                else {
+                    retryFallbacks.add(scored);
+                }
             }
         }
-        List<ScoredCandidate> tier = healthy.isEmpty() ? active : healthy;
-        List<Candidate> ordered = new ArrayList<>(tier.stream().sorted().map(ScoredCandidate::candidate).toList());
+        List<Candidate> ordered = new ArrayList<>(healthy.stream().sorted().map(ScoredCandidate::candidate).toList());
+        retryFallbacks.stream().sorted().map(ScoredCandidate::candidate).forEach(ordered::add);
         Candidate nominalHome = home == null ? null : home.candidate();
         boolean unavailableHome = !ordered.isEmpty() && !ordered.getFirst().equals(nominalHome);
         Snapshot current = snapshot;
-        if (healthy.isEmpty() || ordered.size() == 1 || !isFresh(current, now)) {
-            return new Selection(ordered, nominalHome, unavailableHome, false, false);
+        if (healthy.size() < 2) {
+            return new Selection(ordered, nominalHome, unavailableHome, false, false, false);
+        }
+        if (!isFresh(current, now)) {
+            return new Selection(ordered, nominalHome, unavailableHome, false, false, true);
         }
 
         long wallTime = epochMillis.getAsLong();
         MemorySample primary = current.sample(ordered.getFirst());
-        if (primary == null || primary.pressure().isEmpty() || !primary.overloaded() || !isFresh(primary, now, wallTime)) {
-            return new Selection(ordered, nominalHome, unavailableHome, false, false);
+        if (primary == null || !primary.overloaded()) {
+            return new Selection(ordered, nominalHome, unavailableHome, false, false, false);
+        }
+        if (!isFresh(primary, now, wallTime)) {
+            return new Selection(ordered, nominalHome, unavailableHome, false, false, true);
         }
         MemorySample secondary = current.sample(ordered.get(1));
-        if (secondary == null || secondary.overloaded() || secondary.pressure().orElse(1) >= exit || !isFresh(secondary, now, wallTime)) {
-            return new Selection(ordered, nominalHome, unavailableHome, false, true);
+        boolean staleSecondary = secondary != null && !isFresh(secondary, now, wallTime);
+        if (secondary == null || staleSecondary || secondary.overloaded() || secondary.pressure().orElse(1) >= exit) {
+            return new Selection(ordered, nominalHome, unavailableHome, false, true, staleSecondary);
         }
         ordered.addFirst(ordered.remove(1));
-        return new Selection(ordered, nominalHome, unavailableHome, true, false);
+        return new Selection(ordered, nominalHome, unavailableHome, true, false, false);
     }
 
     private boolean isFresh(Snapshot current, long now)
@@ -152,9 +171,9 @@ final class PooledRoutingAffinity
         return sample.scrape() == null ? now - sample.observedAt() <= maxSampleAgeNanos : isFresh(sample.scrape(), wallTime);
     }
 
-    private static boolean isFresh(RawMemorySample scrape, long wallTime)
+    private boolean isFresh(RawMemorySample scrape, long wallTime)
     {
-        return scrape.scrapedAtMillis() >= wallTime - MAX_SCRAPE_AGE_MILLIS && scrape.evaluatedAtMillis() <= wallTime;
+        return scrape.scrapedAtMillis() >= wallTime - maxScrapeAgeMillis && scrape.evaluatedAtMillis() <= wallTime;
     }
 
     @Nullable
@@ -169,7 +188,9 @@ final class PooledRoutingAffinity
         return ByteBuffer.wrap(hash).getLong();
     }
 
-    record Selection(List<Candidate> candidates, @Nullable Candidate home, boolean unavailableHome, boolean memorySpillover, boolean pressuredFallback) {}
+    record Observation(int missingSamples, int latchedMembers) {}
+
+    record Selection(List<Candidate> candidates, @Nullable Candidate home, boolean unavailableHome, boolean memorySpillover, boolean pressuredFallback, boolean staleNoSpill) {}
 
     private record ScoredCandidate(Candidate candidate, long score)
             implements Comparable<ScoredCandidate>

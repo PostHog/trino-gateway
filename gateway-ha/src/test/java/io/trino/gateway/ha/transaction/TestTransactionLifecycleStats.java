@@ -107,21 +107,26 @@ class TestTransactionLifecycleStats
         var server = MBeanServerFactory.newMBeanServer();
         var stats = new TransactionLifecycleStats();
         stats.setExporter(new MBeanExporter(server));
-        stats.affinityAdmission("tenant-0", false, false, true);
+        stats.affinityDispatch("tenant-0", false, false, true, false);
         for (int index = 0; index < 200; index++) {
-            stats.affinityAdmission("tenant-" + index, true, false, false);
+            stats.affinityDispatch("tenant-" + index, true, false, false, false);
         }
         var pattern = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinitySpilloverStats,*");
+        stats.publishTenantSpillovers();
         assertThat(server.queryNames(pattern, null)).isEmpty();
 
-        stats.affinityAdmission("tenant-0", true, true, false);
+        stats.affinityDispatch("tenant-0", true, true, false, false);
+        assertThat(server.queryNames(pattern, null)).isEmpty();
+        stats.publishTenantSpillovers();
         ObjectName oldest = server.queryNames(pattern, null).iterator().next();
         for (int index = 1; index < 128; index++) {
-            stats.affinityAdmission("tenant-" + index, false, true, false);
+            stats.affinityDispatch("tenant-" + index, false, true, false, false);
         }
-        stats.affinityAdmission("tenant-1", false, true, false);
+        stats.affinityDispatch("tenant-1", false, true, false, false);
+        stats.publishTenantSpillovers();
         Set<ObjectName> beforeEviction = server.queryNames(pattern, null);
-        stats.affinityAdmission("tenant-new", false, true, false);
+        stats.affinityDispatch("tenant-new", false, true, false, false);
+        stats.publishTenantSpillovers();
 
         assertThat(stats.getAffinityHomeHits().getTotalCount()).isEqualTo(1);
         assertThat(stats.getAffinityUnavailablePrimarySpillovers().getTotalCount()).isEqualTo(201);
@@ -135,13 +140,50 @@ class TestTransactionLifecycleStats
     }
 
     @Test
+    void localityReadFailureKeepsTheLastSnapshotAndReportsItsAge()
+            throws Exception
+    {
+        var server = MBeanServerFactory.newMBeanServer();
+        var now = new AtomicLong();
+        var stats = new TransactionLifecycleStats(now::get);
+        stats.setExporter(new MBeanExporter(server));
+        var pattern = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinityActiveClusters,*");
+
+        assertThat(stats.getAffinityLocalitySnapshotAgeSeconds()).isEqualTo(-1);
+        stats.updateAffinityActiveClusters(Map.of("tenant-a", 2L));
+        ObjectName gauge = server.queryNames(pattern, null).iterator().next();
+        now.addAndGet(SECONDS.toNanos(8));
+        stats.affinityLocalityReadFailed(new IllegalStateException("fixture read failure"));
+        assertThat(stats.getAffinityLocalityReadFailures().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityLocalitySnapshotAgeSeconds()).isEqualTo(8);
+        assertThat(server.getAttribute(gauge, "ActiveClusters")).isEqualTo(2L);
+
+        stats.updateAffinityActiveClusters(Map.of());
+        assertThat(stats.getAffinityLocalitySnapshotAgeSeconds()).isZero();
+        assertThat(server.queryNames(pattern, null)).isEmpty();
+    }
+
+    @Test
+    void reportsMemorySignalGapsWithoutPublishingTenantCounters()
+    {
+        var stats = new TransactionLifecycleStats();
+        stats.affinityObservation(new PooledRoutingAffinity.Observation(3, 2));
+        stats.affinityDispatch("tenant-a", false, false, false, true);
+        assertThat(stats.getAffinityMissingRawSamples().getTotalCount()).isEqualTo(3);
+        assertThat(stats.getAffinityLatchedMembers()).isEqualTo(2);
+        assertThat(stats.getAffinityStaleNoSpills().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getAffinityMemoryPressureSpillovers().getTotalCount()).isZero();
+    }
+
+    @Test
     void activeClusterGaugeIsRemovedWhenWorkFinishesAndSharesThePrivateTenantHash()
             throws Exception
     {
         var server = MBeanServerFactory.newMBeanServer();
         var stats = new TransactionLifecycleStats();
         stats.setExporter(new MBeanExporter(server));
-        stats.affinityAdmission("tenant-0", false, true, false);
+        stats.affinityDispatch("tenant-0", false, true, false, false);
+        stats.publishTenantSpillovers();
         stats.updateAffinityActiveClusters(Map.of("tenant-0", 2L));
 
         var active = new ObjectName("io.trino.gateway.ha.transaction:name=TenantAffinityActiveClusters,*");

@@ -22,8 +22,11 @@ change placement. The current deny-only tenant adapter reads one Basic
 credential principal qualified as the coordinator will qualify it; the
 coordinator still verifies credentials and authorization on each statement.
 Gateway UI/API OAuth login and certificate-to-JWT transport do not supply a
-supported pooled Basic principal. Do not advertise OAuth/Bearer pooled SQL
-from enabling transport affinity or the bridge alone.
+supported pooled Basic principal. Pooled routing can bind an opaque Bearer
+credential to work on an ungated pool when tenant affinity is enabled. The
+coordinator authenticates the token, and Gateway verifies the same credential
+for ownership. OAuth transport affinity and the certificate bridge govern
+their own protocol steps.
 
 Preserve the public Host at trusted ingress. Reject or ignore untrusted
 forwarded headers before server-side request rewriting; strip client

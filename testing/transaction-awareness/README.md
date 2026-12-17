@@ -44,6 +44,10 @@ python3 -m unittest -v test_pool_lifecycle test_graceful_shutdown test_whole_que
 - Cross-replica transaction and query affinity during drain: new statements
   exclude the draining member while existing transactions and continuations
   retain their original coordinator.
+- Canonical tenant affinity across both replicas, including service principals,
+  failover during a drain, and the shared active-cluster gauge.
+- Unbound Bearer routing on an ungated pool and durable ownership checks across
+  replicas.
 - Suspect-member replacement, forgotten executing queries, authenticated absence
   receipts, and lifecycle locks that do not stall admitted response completion.
 

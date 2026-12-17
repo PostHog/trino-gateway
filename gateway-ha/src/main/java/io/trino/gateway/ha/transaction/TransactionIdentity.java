@@ -35,6 +35,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class TransactionIdentity
 {
+    private static final String BEARER_OWNER_PREFIX = "bearer:";
     private final byte[] key;
 
     public TransactionIdentity(String key)
@@ -44,8 +45,16 @@ public final class TransactionIdentity
 
     public String owner(HttpServletRequest request)
     {
+        return owner(request, false);
+    }
+
+    String owner(HttpServletRequest request, boolean allowBearer)
+    {
         String authorization = singleHeader(request, "Authorization")
                 .orElseThrow(() -> error(401, "Transaction-aware statement requests require Basic authorization"));
+        if (allowBearer && authorization.length() <= 8192 && authorization.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return bearerOwner(request, authorization.substring(7));
+        }
         if (authorization.length() > 8192 || !authorization.regionMatches(true, 0, "Basic ", 0, 6)) {
             throw error(401, "Transaction-aware routing currently supports stable Basic credentials only");
         }
@@ -70,6 +79,32 @@ public final class TransactionIdentity
         return digest("credential\0" + TenantPrincipals.requestHost(request).orElse("") + "\0" + Base64.getEncoder().encodeToString(credential)) + ":" + digest("context\0" + user + "\0" + originalUser);
     }
 
+    private String bearerOwner(HttpServletRequest request, String token)
+    {
+        if (token.isEmpty() || !token.chars().allMatch(character -> character > 32 && character < 127)) {
+            throw error(401, "Malformed Bearer authorization");
+        }
+        Optional<String> user = singleHeader(request, "X-Trino-User");
+        Optional<String> originalUser = singleHeader(request, "X-Trino-Original-User").or(() -> user);
+        if (user.filter(TransactionIdentity::invalidUser).isPresent() || originalUser.filter(TransactionIdentity::invalidUser).isPresent()) {
+            throw error(400, "Invalid Trino user context");
+        }
+        // The coordinator authenticates the opaque token. The ledger binds ownership to the same
+        // credential, host and supplied user context without interpreting any token claims.
+        return BEARER_OWNER_PREFIX + digest("bearer\0" + TenantPrincipals.requestHost(request).orElse("") + "\0" + token) +
+                ":" + digest("context\0" + user.orElse("") + "\0" + originalUser.orElse(""));
+    }
+
+    private static boolean invalidUser(String user)
+    {
+        return user.isBlank() || user.length() > 1024;
+    }
+
+    static boolean isBearerOwner(String owner)
+    {
+        return owner.startsWith(BEARER_OWNER_PREFIX);
+    }
+
     public void validateContinuation(HttpServletRequest request, String recordedOwner)
     {
         boolean hasUser = singleHeader(request, "X-Trino-User").isPresent() || singleHeader(request, "X-Trino-Original-User").isPresent();
@@ -79,9 +114,9 @@ public final class TransactionIdentity
             }
             return;
         }
-        String suppliedOwner = owner(request);
-        String expected = hasUser ? recordedOwner : recordedOwner.substring(0, 64);
-        String supplied = hasUser ? suppliedOwner : suppliedOwner.substring(0, 64);
+        String suppliedOwner = owner(request, isBearerOwner(recordedOwner));
+        String expected = hasUser ? recordedOwner : recordedOwner.substring(0, recordedOwner.lastIndexOf(':'));
+        String supplied = hasUser ? suppliedOwner : suppliedOwner.substring(0, suppliedOwner.lastIndexOf(':'));
         if (!MessageDigest.isEqual(expected.getBytes(UTF_8), supplied.getBytes(UTF_8))) {
             throw error(403, "Query ownership does not match the supplied credentials");
         }

@@ -57,6 +57,22 @@ final class TestPrometheusClusterLoadSource
     }
 
     @Test
+    void keepsAcceptingLegacyLoadValuesWithNonnumericTimestamps()
+    {
+        prometheus.respond("queued", () -> json(victoriaMetricsVector("b1", "3").replace("1700000000", "\"1700000000\"")));
+        prometheus.vector("running", Map.of("b1", "4"));
+        ClusterStats stats = source(configuration(false)).enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
+        assertThat(stats.externalLoad().orElseThrow().queuedQueryCount()).hasValue(3);
+    }
+
+    @Test
+    void affinityRequiresBothRawQueriesWithAnExternalSource()
+    {
+        assertThatThrownBy(() -> new PrometheusClusterLoadSource(httpClient, configuration(true), true, true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("loadRawMemoryPressureQuery");
+    }
+
+    @Test
     void enrichesEachBackendFromItsSeriesAndKeepsHealth()
     {
         prometheus.vector("queued", Map.of("b1", "3", "b2", "0"));
@@ -99,6 +115,10 @@ final class TestPrometheusClusterLoadSource
         assertThat(stats.externalLoad().orElseThrow().rawMemorySample())
                 .contains(new ExternalLoad.RawMemorySample(0.20, 1700000000123L, 1700000000000L));
 
+        prometheus.respond("raw", () -> json(victoriaMetricsVector("b1", "0.20").replace("1700000000", "\"1700000000\"")));
+        stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
+
         prometheus.respond("raw", () -> new MockResponse().setResponseCode(503));
         stats = source(configuration).enrich(health).getFirst();
         assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
@@ -106,7 +126,7 @@ final class TestPrometheusClusterLoadSource
 
         configuration.setLoadRawMemoryPressureQuery("");
         configuration.setLoadRawMemoryPressureTimestampQuery("");
-        stats = new PrometheusClusterLoadSource(httpClient, configuration, true, true).enrich(health).getFirst();
+        stats = source(configuration).enrich(health).getFirst();
         assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
         assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
     }

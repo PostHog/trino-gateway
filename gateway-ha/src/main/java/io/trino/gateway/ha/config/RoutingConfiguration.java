@@ -14,10 +14,8 @@
 package io.trino.gateway.ha.config;
 
 import io.airlift.units.Duration;
-import jakarta.annotation.Nullable;
 
 import java.util.Map;
-import java.util.Set;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 
@@ -61,7 +59,6 @@ public class RoutingConfiguration
     // running queries, plus extra weight for memory pressure), after health. See BackendLoad.
     private boolean loadAwarePooledRoutingEnabled;
     private boolean orgAffinityPooledRoutingEnabled;
-    private Set<String> affinityUnmappedOperationalPrincipals = Set.of();
     private double affinityMaxMemoryPressure = 0.85;
     private double affinityMemoryPressureExit = 0.70;
     private int affinityMemoryOverloadConsecutiveSamples = 2;
@@ -168,16 +165,6 @@ public class RoutingConfiguration
     public void setOrgAffinityPooledRoutingEnabled(boolean orgAffinityPooledRoutingEnabled)
     {
         this.orgAffinityPooledRoutingEnabled = orgAffinityPooledRoutingEnabled;
-    }
-
-    public Set<String> getAffinityUnmappedOperationalPrincipals()
-    {
-        return affinityUnmappedOperationalPrincipals;
-    }
-
-    public void setAffinityUnmappedOperationalPrincipals(@Nullable Set<String> affinityUnmappedOperationalPrincipals)
-    {
-        this.affinityUnmappedOperationalPrincipals = affinityUnmappedOperationalPrincipals == null ? Set.of() : Set.copyOf(affinityUnmappedOperationalPrincipals);
     }
 
     public double getAffinityMaxMemoryPressure()

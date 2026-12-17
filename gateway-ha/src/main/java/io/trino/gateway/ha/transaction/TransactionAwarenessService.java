@@ -117,6 +117,7 @@ public class TransactionAwarenessService
     private static final String ADMISSION_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".admission";
     private static final String RESPONSE_RECEIVED_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".responseReceived";
     private static final String CAPACITY_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".capacity";
+    private static final String AFFINITY_DISPATCH_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".affinityDispatch";
     private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build())
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final TransactionAwarenessConfiguration config;
@@ -133,7 +134,6 @@ public class TransactionAwarenessService
     private final boolean loadAwarePooledRouting;
     @Nullable
     private final PooledRoutingAffinity affinity;
-    private final Set<String> affinityUnmappedOperationalPrincipals;
     private final RecentDispatches recentDispatches;
     private final PendingSelections pendingSelections = new PendingSelections();
     // Null uses ThreadLocalRandom. Tests set a seeded Random.
@@ -141,6 +141,8 @@ public class TransactionAwarenessService
     private volatile LongSupplier nanoTime = System::nanoTime;
     private final ScheduledExecutorService maintenance;
     private final ScheduledExecutorService retention;
+    @Nullable
+    private final ScheduledExecutorService affinityMetrics;
     private final RetentionScan queryRetention = new RetentionScan();
     private final RetentionScan rejectionRetention = new RetentionScan();
     private RoutingManager routingManager;
@@ -172,7 +174,6 @@ public class TransactionAwarenessService
         long decayTauNanos = Math.max(SECONDS.toNanos(1), Math.min(taskDelay.roundTo(NANOSECONDS), SECONDS.toNanos(15)));
         recentDispatches = new RecentDispatches(decayTauNanos);
         affinity = routing.isOrgAffinityPooledRoutingEnabled() ? new PooledRoutingAffinity(routing, 2 * taskDelay.roundTo(NANOSECONDS)) : null;
-        affinityUnmappedOperationalPrincipals = routing.getAffinityUnmappedOperationalPrincipals();
         identity = config.isEnabled() ? new TransactionIdentity(config.getIdentityKey()) : null;
         this.backendManager = backendManager;
         this.httpClient = httpClient;
@@ -181,23 +182,36 @@ public class TransactionAwarenessService
         capacity = config.isEnabled() ? new TransactionRequestCapacity(config, configuration.getRouting().getAsyncTimeout()) : null;
         maintenance = config.isEnabled() ? startSupersededSweep() : null;
         retention = config.isEnabled() && config.getLedgerRetentionDays() > 0 ? startLedgerRetention() : null;
+        affinityMetrics = affinity == null ? null : startAffinityMetrics(taskDelay);
     }
 
     @Override
     public void observe(List<ClusterStats> stats)
     {
         if (affinity != null) {
-            affinity.observe(stats, nanoTime.getAsLong());
-            try {
-                lifecycleStats.updateAffinityActiveClusters(withDeadline(
-                        System.nanoTime() + SECONDS.toNanos(1),
-                        true,
-                        () -> store.activeAffinityClusters(TransactionLifecycleStats.MAX_AFFINITY_TENANTS)));
-            }
-            catch (RuntimeException e) {
-                lifecycleStats.updateAffinityActiveClusters(Map.of());
-                log.debug(e, "Could not read active affinity clusters");
-            }
+            lifecycleStats.affinityObservation(affinity.observe(stats, nanoTime.getAsLong()));
+        }
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored") // This executor owns the periodic task and cancels it on shutdown.
+    private ScheduledExecutorService startAffinityMetrics(Duration taskDelay)
+    {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(daemonThreadsNamed("transaction-affinity-metrics-%s"));
+        executor.scheduleWithFixedDelay(this::refreshAffinityMetrics, 0, Math.max(1, taskDelay.toMillis()), MILLISECONDS);
+        return executor;
+    }
+
+    void refreshAffinityMetrics()
+    {
+        lifecycleStats.publishTenantSpillovers();
+        try {
+            lifecycleStats.updateAffinityActiveClusters(withDeadline(
+                    System.nanoTime() + SECONDS.toNanos(1),
+                    false,
+                    () -> store.activeAffinityClusters(TransactionLifecycleStats.MAX_AFFINITY_TENANTS)));
+        }
+        catch (RuntimeException e) {
+            lifecycleStats.affinityLocalityReadFailed(e);
         }
     }
 
@@ -356,7 +370,7 @@ public class TransactionAwarenessService
                 Optional<String> transaction = TransactionIdentity.transactionId(request);
                 Admission admission;
                 if (submission) {
-                    String owner = identity.owner(request);
+                    String owner = identity.owner(request, affinity != null || transaction.isPresent());
                     if (transaction.isPresent()) {
                         admission = store.admitTransaction(transaction.orElseThrow(), owner, tenantGate(request));
                     }
@@ -657,6 +671,30 @@ public class TransactionAwarenessService
      */
     private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request)
     {
+        boolean reselected = false;
+        while (true) {
+            try {
+                return admitPooledFromSnapshot(group, owner, lease, request);
+            }
+            catch (StoreException failure) {
+                if (affinity != null && failure.code() == TransactionStore.ErrorCode.TENANT_NOT_ADMITTED) {
+                    lifecycleStats.affinityTenantRejected();
+                }
+                if (failure.code() != TransactionStore.ErrorCode.TENANT_BINDING_CHANGED) {
+                    throw failure;
+                }
+                lifecycleStats.affinityBindingChanged();
+                if (reselected) {
+                    throw failure;
+                }
+                reselected = true;
+                lease.remaining();
+            }
+        }
+    }
+
+    private Admission admitPooledFromSnapshot(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request)
+    {
         TransactionStore.TenantGate gate = tenantGate(request);
         String principal = gate == null ? null : gate.principal();
         PoolStore.PoolRouting pooled = affinity == null ? pools.routing(group) : pools.affinityRouting(group, principal);
@@ -676,9 +714,8 @@ public class TransactionAwarenessService
         String tenant = null;
         if (affinity != null) {
             tenant = pooled.tenant();
-            boolean unmappedOperational = !pooled.tenantAdmissionEnabled() && principal != null && affinityUnmappedOperationalPrincipals.contains(principal);
-            if (pooled.ambiguousTenant() || (tenant == null && !unmappedOperational)) {
-                throw tenantNotAdmittedError();
+            if (pooled.ambiguousTenant() || (tenant == null && pooled.tenantAdmissionEnabled())) {
+                throw new StoreException(TransactionStore.ErrorCode.TENANT_NOT_ADMITTED, "The request has no admitted tenant");
             }
             gate = new TransactionStore.TenantGate(principal, true, tenant);
         }
@@ -710,19 +747,16 @@ public class TransactionAwarenessService
                 }
                 if (selection != null) {
                     boolean memorySpillover = attempts == 1 && selection.memorySpillover();
-                    lifecycleStats.affinityAdmission(
+                    request.setAttribute(AFFINITY_DISPATCH_ATTRIBUTE, new AffinityDispatch(
                             tenant,
                             !candidate.equals(selection.home()) && (!memorySpillover || selection.unavailableHome()),
                             memorySpillover,
-                            attempts == 1 && selection.pressuredFallback());
+                            attempts == 1 && selection.pressuredFallback(),
+                            selection.staleNoSpill()));
                 }
                 return admission;
             }
             catch (StoreException rejection) {
-                if (rejection.code() == TransactionStore.ErrorCode.TENANT_NOT_ADMITTED) {
-                    log.debug("Rejected statement for unadmitted tenant in pool %s", group);
-                    throw tenantNotAdmittedError();
-                }
                 if (!List.of(TransactionStore.ErrorCode.NOT_ACTIVE, TransactionStore.ErrorCode.NOT_FOUND, TransactionStore.ErrorCode.CONFLICT).contains(rejection.code())) {
                     throw rejection;
                 }
@@ -908,7 +942,24 @@ public class TransactionAwarenessService
             return null;
         }
         Optional<String> username = request.getAttribute(TRINO_REQUEST_USER) instanceof TrinoRequestUser user ? user.getUser() : Optional.empty();
-        return new RequestContext(admission(request), lease, request.getMethod(), request.getRequestURI(), username);
+        return new RequestContext(
+                admission(request),
+                lease,
+                request.getMethod(),
+                request.getRequestURI(),
+                username,
+                (AffinityDispatch) request.getAttribute(AFFINITY_DISPATCH_ATTRIBUTE));
+    }
+
+    private record AffinityDispatch(String tenant, boolean unavailablePrimary, boolean memorySpillover, boolean pressuredFallback, boolean staleNoSpill) {}
+
+    public void recordDispatch(RequestContext context)
+    {
+        AffinityDispatch dispatch = context.affinityDispatch;
+        if (dispatch != null) {
+            context.affinityDispatch = null;
+            lifecycleStats.affinityDispatch(dispatch.tenant(), dispatch.unavailablePrimary(), dispatch.memorySpillover(), dispatch.pressuredFallback(), dispatch.staleNoSpill());
+        }
     }
 
     public static final class RequestContext
@@ -919,15 +970,18 @@ public class TransactionAwarenessService
         private final String method;
         private final String requestUri;
         private final Optional<String> username;
+        @Nullable
+        private AffinityDispatch affinityDispatch;
         private volatile boolean responseReceived;
 
-        private RequestContext(Admission admission, TransactionRequestCapacity.Lease lease, String method, String requestUri, Optional<String> username)
+        private RequestContext(Admission admission, TransactionRequestCapacity.Lease lease, String method, String requestUri, Optional<String> username, @Nullable AffinityDispatch affinityDispatch)
         {
             this.admission = admission;
             this.lease = lease;
             this.method = method;
             this.requestUri = requestUri;
             this.username = username;
+            this.affinityDispatch = affinityDispatch;
         }
 
         public Optional<String> username()
@@ -993,6 +1047,15 @@ public class TransactionAwarenessService
     @PreDestroy
     public void shutdown()
     {
+        if (affinityMetrics != null) {
+            affinityMetrics.shutdownNow();
+            try {
+                affinityMetrics.awaitTermination(5, SECONDS);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         if (maintenance != null) {
             maintenance.shutdownNow();
             try {
@@ -1032,6 +1095,7 @@ public class TransactionAwarenessService
     {
         if (!poolConfig.isEnabled() || !poolConfig.hasVerifiedTenantIdentity() ||
                 context.admission == null || context.admission.backend().poolId() == null ||
+                TransactionIdentity.isBearerOwner(context.admission.ownerHash()) ||
                 !context.method.equals("POST") || !statementPaths.contains(context.requestUri) || response.statusCode() != 401) {
             return Optional.empty();
         }

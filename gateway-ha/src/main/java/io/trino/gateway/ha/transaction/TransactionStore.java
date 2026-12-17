@@ -618,12 +618,21 @@ public final class TransactionStore
     {
         check(ownerHash != null && !ownerHash.isEmpty(), ErrorCode.OWNER_MISMATCH, "Missing owner binding");
         UUID id = UUID.randomUUID();
-        handle.createUpdate(
-                        """
-                        INSERT INTO transaction_admission (admission_id, incarnation, owner_hash, transaction_id, query_id, affinity_tenant, state)
-                        VALUES (:id, :backend, :owner, :transaction, :query, :tenant, 'PENDING')
-                        """).bind("id", id).bind("backend", backend.incarnation()).bind("owner", ownerHash)
-                .bind("transaction", transactionId).bind("query", queryId).bind("tenant", affinityTenant).execute();
+        var insert = handle.createUpdate(affinityTenant == null
+                        ? """
+                          INSERT INTO transaction_admission (admission_id, incarnation, owner_hash, transaction_id, query_id, state)
+                          VALUES (:id, :backend, :owner, :transaction, :query, 'PENDING')
+                          """
+                        : """
+                          INSERT INTO transaction_admission (admission_id, incarnation, owner_hash, transaction_id, query_id, affinity_tenant, state)
+                          VALUES (:id, :backend, :owner, :transaction, :query, :tenant, 'PENDING')
+                          """)
+                .bind("id", id).bind("backend", backend.incarnation()).bind("owner", ownerHash)
+                .bind("transaction", transactionId).bind("query", queryId);
+        if (affinityTenant != null) {
+            insert.bind("tenant", affinityTenant);
+        }
+        insert.execute();
         return new Admission(id, backend, ownerHash, transactionId, queryId);
     }
 
@@ -838,7 +847,9 @@ public final class TransactionStore
         return handle.createQuery(
                         """
                         WITH tenants AS (
-                          SELECT DISTINCT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal IN (:principal, :anchor)
+                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :principal
+                          UNION
+                          SELECT tenant FROM pool_tenant_principal WHERE pool_id = :pool AND principal = :anchor
                         )
                         SELECT t.tenant, coalesce(a.state, 'PENDING') AS state
                         FROM tenants t

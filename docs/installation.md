@@ -687,7 +687,7 @@ The source runs when either load-aware ordering or tenant affinity is enabled.
 | `monitor.loadRunningQueriesQuery` | empty | PromQL for running queries. Required with load-aware ordering. With affinity alone, set both query counts or omit both. |
 | `monitor.loadReservedMemoryQuery` | empty | PromQL for reserved query memory in bytes. Optional. |
 | `monitor.loadMaxMemoryQuery` | empty | PromQL for maximum query memory in bytes. Optional. |
-| `monitor.loadRawMemoryPressureQuery` | empty | PromQL for reserved divided by maximum query memory. Set with the raw memory timestamp query to enable Prometheus-based affinity spillover. |
+| `monitor.loadRawMemoryPressureQuery` | empty | PromQL for reserved divided by maximum query memory. Required with the raw memory timestamp query when tenant affinity and this source are enabled. |
 | `monitor.loadRawMemoryPressureTimestampQuery` | empty | PromQL returning the oldest source scrape timestamp for the raw memory ratio, in epoch seconds per backend. |
 | `monitor.loadWorkerCountQuery` | empty | PromQL for active worker count per backend. Optional. Used for same-unit per-worker normalization when every reporting member in the tier reports positive workers. |
 | `monitor.loadQueryTimeout` | `5s` | Maximum wait for all queries in one refresh. Must be shorter than `taskDelay`. |

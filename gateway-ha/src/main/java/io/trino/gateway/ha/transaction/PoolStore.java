@@ -22,6 +22,7 @@ import io.trino.gateway.ha.persistence.GatewayDatabase;
 import jakarta.annotation.Nullable;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.statement.Query;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -1374,31 +1375,43 @@ public final class PoolStore
             String[] canaryRevision = {""};
             String[] tenant = {null};
             boolean[] ambiguousTenant = {false};
-            handle.createQuery(
+            Query routing = handle.createQuery(
                             """
                             SELECT p.api_mode, p.canary_revision, p.tenant_admission_enabled,
-                              binding.tenant, binding.ambiguous,
                               b.current_name, b.incarnation, b.instance_id, b.backend_url, b.config_revision, b.lead, b.state
+                              %s
                             FROM pool p
-                            LEFT JOIN LATERAL (
-                              SELECT min(tenant) AS tenant, count(DISTINCT tenant) > 1 AS ambiguous
-                              FROM pool_tenant_principal
-                              WHERE pool_id = p.pool_id AND principal IN (:principal, :anchor)
-                            ) binding ON true
+                            %s
                             LEFT JOIN transaction_backend b
                               ON b.pool_id = p.pool_id AND b.current_name IS NOT NULL
                               AND (b.state = 'ACTIVE' OR (:includeUnavailable AND b.state IN ('DRAINING', 'SUSPECT')))
                             WHERE p.pool_id = :pool
-                            """).bind("pool", poolId).bind("includeUnavailable", affinity)
-                    .bind("principal", principal)
-                    .bind("anchor", principal == null ? null : TenantPrincipals.serviceRoutingAnchor(principal).orElse(null))
-                    .map((rs, _) -> {
+                            """.formatted(
+                                    affinity ? ", binding.tenant, binding.ambiguous" : "",
+                                    affinity
+                                            ? """
+                                              LEFT JOIN LATERAL (
+                                                SELECT min(tenant) AS tenant, count(DISTINCT tenant) > 1 AS ambiguous
+                                                FROM pool_tenant_principal
+                                                WHERE pool_id = p.pool_id AND principal IN (:principal, :anchor)
+                                              ) binding ON true
+                                              """
+                                            : ""))
+                    .bind("pool", poolId)
+                    .bind("includeUnavailable", affinity);
+            if (affinity) {
+                routing.bind("principal", principal)
+                        .bind("anchor", principal == null ? null : TenantPrincipals.serviceRoutingAnchor(principal).orElse(null));
+            }
+            routing.map((rs, _) -> {
                         // Every row repeats the pool columns.
                         pooled[0] = "POOLED".equals(rs.getString("api_mode"));
                         tenantAdmissionEnabled[0] = rs.getBoolean("tenant_admission_enabled");
                         canaryRevision[0] = rs.getString("canary_revision");
-                        tenant[0] = rs.getString("tenant");
-                        ambiguousTenant[0] = rs.getBoolean("ambiguous");
+                        if (affinity) {
+                            tenant[0] = rs.getString("tenant");
+                            ambiguousTenant[0] = rs.getBoolean("ambiguous");
+                        }
                         String name = rs.getString("current_name");
                         return name == null
                                 ? Optional.<Candidate>empty()

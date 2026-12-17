@@ -88,6 +88,7 @@ public class PrometheusClusterLoadSource
     private final Optional<String> workerCountQuery;
     private final Duration timeout;
     private final AtomicLong lastWarnNanos = new AtomicLong(System.nanoTime() - WARN_INTERVAL_NANOS);
+    private final AtomicLong lastRawRangeWarningNanos = new AtomicLong(System.nanoTime() - WARN_INTERVAL_NANOS);
 
     @VisibleForTesting
     PrometheusClusterLoadSource(HttpClient httpClient, MonitorConfiguration configuration)
@@ -126,6 +127,9 @@ public class PrometheusClusterLoadSource
         }
         if (reservedMemoryQuery.isPresent() != maxMemoryQuery.isPresent()) {
             throw new IllegalArgumentException("Set both loadReservedMemoryQuery and loadMaxMemoryQuery, or neither");
+        }
+        if (affinityEnabled && (rawMemoryPressureQuery.isEmpty() || rawMemoryPressureTimestampQuery.isEmpty())) {
+            throw new IllegalArgumentException("Prometheus tenant affinity requires loadRawMemoryPressureQuery and loadRawMemoryPressureTimestampQuery");
         }
         if (rawMemoryPressureQuery.isPresent() != rawMemoryPressureTimestampQuery.isPresent()) {
             throw new IllegalArgumentException("Set both loadRawMemoryPressureQuery and loadRawMemoryPressureTimestampQuery, or neither");
@@ -178,11 +182,14 @@ public class PrometheusClusterLoadSource
                 reservedValues = await(reserved, deadline, "reserved memory");
                 maxValues = await(max, deadline, "maximum memory");
                 workerValues = await(workers, deadline, "worker count");
-                rawPressureValues = await(rawPressure, deadline, "raw memory pressure");
-                rawTimestampValues = await(rawTimestamp, deadline, "raw memory scrape timestamp");
+                rawPressureValues = await(rawPressure, deadline, "raw memory pressure", true);
+                rawTimestampValues = await(rawTimestamp, deadline, "raw memory scrape timestamp", true);
             }
             finally {
                 sent.forEach(future -> future.cancel(true));
+            }
+            if (rawPressureValues.values().stream().anyMatch(sample -> sample.value() > 1)) {
+                warn(lastRawRangeWarningNanos, "Raw memory pressure exceeded 1.0 and was clamped. Configure the query to return a ratio from 0 to 1");
             }
             List<ClusterStats> enriched = new ArrayList<>(stats.size());
             for (ClusterStats clusterStats : stats) {
@@ -281,6 +288,11 @@ public class PrometheusClusterLoadSource
 
     private Map<String, Sample> await(@Nullable HttpResponseFuture<StringResponse> future, long deadlineNanos, String metric)
     {
+        return await(future, deadlineNanos, metric, false);
+    }
+
+    private Map<String, Sample> await(@Nullable HttpResponseFuture<StringResponse> future, long deadlineNanos, String metric, boolean requireTimestamp)
+    {
         if (future == null) {
             return Map.of();
         }
@@ -290,7 +302,7 @@ public class PrometheusClusterLoadSource
                 warn("Load source query for %s returned HTTP %s".formatted(metric, response.getStatusCode()));
                 return Map.of();
             }
-            Optional<Vector> parsed = parse(response.getBody());
+            Optional<Vector> parsed = parse(response.getBody(), requireTimestamp);
             if (parsed.isEmpty()) {
                 warn("Load source query for %s returned an unexpected response".formatted(metric));
                 return Map.of();
@@ -331,6 +343,11 @@ public class PrometheusClusterLoadSource
     @VisibleForTesting
     static Optional<Vector> parse(String body)
     {
+        return parse(body, false);
+    }
+
+    private static Optional<Vector> parse(String body, boolean requireTimestamp)
+    {
         JsonNode root;
         try {
             root = OBJECT_MAPPER.readTree(body);
@@ -356,7 +373,7 @@ public class PrometheusClusterLoadSource
                 continue;
             }
             String backend = backendNode.asText();
-            Optional<Sample> value = sampleValue(series.path("value"));
+            Optional<Sample> value = sampleValue(series.path("value"), requireTimestamp);
             if (value.isEmpty() || values.containsKey(backend) || rejected.contains(backend)) {
                 rejected.add(backend);
                 values.remove(backend);
@@ -367,18 +384,22 @@ public class PrometheusClusterLoadSource
         return Optional.of(new Vector(Map.copyOf(values), seriesCount, seriesWithoutBackend));
     }
 
-    private static Optional<Sample> sampleValue(JsonNode value)
+    private static Optional<Sample> sampleValue(JsonNode value, boolean requireTimestamp)
     {
-        if (!value.isArray() || value.size() != 2 || !value.get(0).isNumber() || !value.get(1).isTextual()) {
+        if (!value.isArray() || value.size() != 2 || !value.get(1).isTextual()) {
             return Optional.empty();
         }
-        double timestamp = value.get(0).asDouble();
-        if (!Double.isFinite(timestamp) || timestamp < 0 || timestamp >= Long.MAX_VALUE / 1000.0) {
-            return Optional.empty();
+        long timestampMillis = 0;
+        if (requireTimestamp) {
+            double timestamp = value.get(0).asDouble(Double.NaN);
+            if (!value.get(0).isNumber() || !Double.isFinite(timestamp) || timestamp < 0 || timestamp >= Long.MAX_VALUE / 1000.0) {
+                return Optional.empty();
+            }
+            timestampMillis = Math.round(timestamp * 1000);
         }
         try {
             double number = Double.parseDouble(value.get(1).asText());
-            return Double.isFinite(number) && number >= 0 ? Optional.of(new Sample(number, Math.round(timestamp * 1000))) : Optional.empty();
+            return Double.isFinite(number) && number >= 0 ? Optional.of(new Sample(number, timestampMillis)) : Optional.empty();
         }
         catch (NumberFormatException e) {
             return Optional.empty();
@@ -393,9 +414,14 @@ public class PrometheusClusterLoadSource
 
     private void warn(String message)
     {
+        warn(lastWarnNanos, message);
+    }
+
+    private static void warn(AtomicLong lastWarning, String message)
+    {
         long now = System.nanoTime();
-        long last = lastWarnNanos.get();
-        if (now - last >= WARN_INTERVAL_NANOS && lastWarnNanos.compareAndSet(last, now)) {
+        long last = lastWarning.get();
+        if (now - last >= WARN_INTERVAL_NANOS && lastWarning.compareAndSet(last, now)) {
             log.warn("%s", message);
         }
         else {

@@ -27,6 +27,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.UUID;
 
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestPooledRoutingAffinity
@@ -43,6 +44,39 @@ final class TestPooledRoutingAffinity
         assertThat(affinity.select("org-42", List.of(MEMBERS.get(1), MEMBERS.getFirst(), draining), _ -> false, now).candidates())
                 .extracting(Candidate::instanceId)
                 .containsExactly("i-1", "i-2");
+    }
+
+    @Test
+    void triesCachedUnhealthyActiveMembersAfterTheHealthyTier()
+    {
+        assertThat(affinity.select("org-42", MEMBERS, member -> member.instanceId().equals("i-2"), now).candidates())
+                .extracting(Candidate::instanceId)
+                .containsExactly("i-2", "i-3", "i-1");
+    }
+
+    @Test
+    void minuteScrapesAndOneMissingSamplePreserveTheOverloadLatch()
+    {
+        PooledRoutingAffinity minuteAffinity = new PooledRoutingAffinity(new RoutingConfiguration(), MINUTES.toNanos(2), () -> epochMillis);
+        for (int minute = 1; minute <= 6; minute++) {
+            epochMillis += 60_000;
+            double pressure = minute <= 2 ? 0.95 : 0.20;
+            ClusterStats home = sample("i-3", -1);
+            if (minute != 4) {
+                home = home.toBuilder().externalLoad(Optional.of(new ExternalLoad(
+                        OptionalInt.empty(),
+                        OptionalInt.empty(),
+                        OptionalLong.empty(),
+                        OptionalLong.empty(),
+                        OptionalInt.empty(),
+                        Optional.of(new RawMemorySample(pressure, epochMillis, epochMillis - 65_000))))).build();
+            }
+            long observedAt = MINUTES.toNanos(minute);
+            minuteAffinity.observe(List.of(home, sample("i-1", 20), sample("i-2", 20)), observedAt);
+            assertThat(minuteAffinity.select("org-42", MEMBERS, _ -> true, observedAt).candidates().getFirst().instanceId())
+                    .describedAs("monitor observation %s", minute)
+                    .isEqualTo(minute == 1 || minute == 6 ? "i-3" : "i-1");
+        }
     }
 
     @Test

@@ -66,6 +66,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
@@ -825,11 +826,10 @@ class TestPooledRouting
     }
 
     @Test
-    void onlyExplicitlyAllowedUnmappedOperationalLoginsKeepLegacyRouting()
+    void unboundBasicAndBearerLoginsUseLegacyOrderingWhenTenantAdmissionIsOff()
     {
         configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
         configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
-        configuration.getRouting().setAffinityUnmappedOperationalPrincipals(Set.of("__trino_ops"));
         configureTenantIdentity();
         restartService();
         member("i-1", true);
@@ -837,12 +837,19 @@ class TestPooledRouting
         probeSucceeds();
         stats("i-1", 30, 30, 0, 100);
         stats("i-2", 0, 0, 0, 100);
-        expectTenantAuthChallenge(() -> resolveAs("acme.unknown", DOMAIN, Map.of()));
+        assertThat(resolveAs("acme.unknown", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
         assertThat(resolveAs("__trino_ops", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
-        assertThat(admissionCount()).isEqualTo(1);
-        assertThatThrownBy(() -> service.resolve(request(Map.of("Authorization", List.of("Bearer unbound")))))
-                .isInstanceOfSatisfying(WebApplicationException.class, error -> assertThat(error.getResponse().getStatus()).isEqualTo(401));
-        assertThat(admissionCount()).isEqualTo(1);
+        Map<String, List<String>> bearer = Map.of("Authorization", List.of("Bearer unbound"));
+        RoutingTargetResponse response = service.resolve(request(bearer));
+        assertThat(response.routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
+        service.completeRequest(response.modifiedRequest());
+        assertThat(admissionCount()).isEqualTo(3);
+
+        enableTenantGate();
+        expectTenantAuthChallenge(() -> service.resolve(request(bearer)));
+        expectTenantAuthChallenge(() -> resolveAs("acme.unknown", DOMAIN, Map.of()));
+        assertThat(admissionCount()).isEqualTo(3);
+        assertThat(lifecycleStats.getAffinityTenantRejections().getTotalCount()).isEqualTo(2);
     }
 
     @Test
@@ -858,15 +865,15 @@ class TestPooledRouting
     }
 
     @Test
-    void aPoolWithAffinityAndNoTenantAdmissionRefusesUnboundLogins()
+    void aPoolWithAffinityAndNoTenantAdmissionRoutesUnboundLogins()
     {
         configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
         configureTenantIdentity();
         restartService();
         member("i-1", true);
         probeSucceeds();
-        expectTenantAuthChallenge(() -> resolveAs("unbound", DOMAIN, Map.of()));
-        assertThat(admissionCount()).isZero();
+        assertThat(resolveAs("unbound", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        assertThat(admissionCount()).isEqualTo(1);
     }
 
     @Test
@@ -889,9 +896,91 @@ class TestPooledRouting
             return List.of(backend("i-1"));
         });
 
-        expectStatus(503, "ROUTING_STATE_TENANT_BINDING_CHANGED", () -> resolveAs("analyst", "acme." + DOMAIN, Map.of()));
-        assertThat(admissionCount()).isZero();
         assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        assertThat(admissionCount()).isEqualTo(1);
+        assertThat(lifecycleStats.getAffinityBindingChanges().getTotalCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aSecondBindingChangeReturnsRetryable503WithoutAdmitting()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        publishPrincipals("org-43", "other");
+        admitTenant("org-42");
+        admitTenant("org-43");
+        probeSucceeds();
+
+        AtomicInteger selections = new AtomicInteger();
+        when(backendManager.getAllBackends()).thenAnswer(_ -> {
+            int selection = selections.incrementAndGet();
+            if (selection <= 2) {
+                String oldTenant = selection == 1 ? "org-42" : "org-43";
+                String newTenant = selection == 1 ? "org-43" : "org-42";
+                pools.publishTenantPrincipals(POOL, oldTenant, guard("op-remove-" + selection, "principals"), "rev-2", List.of("anchor-" + oldTenant));
+                pools.publishTenantPrincipals(POOL, newTenant, guard("op-bind-" + selection, "principals"), "rev-2", List.of("acme.analyst", "anchor-" + newTenant));
+            }
+            return List.of(backend("i-1"));
+        });
+
+        expectStatus(503, "ROUTING_STATE_TENANT_BINDING_CHANGED", () -> resolveAs("analyst", "acme." + DOMAIN, Map.of()));
+        assertThat(selections.get()).isEqualTo(2);
+        assertThat(lifecycleStats.getAffinityBindingChanges().getTotalCount()).isEqualTo(2);
+        assertThat(admissionCount()).isZero();
+    }
+
+    @Test
+    void affinityCountsOnlyTheSubmittedDispatch()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        probeSucceeds();
+
+        var headers = Map.of(
+                "Host", List.of("acme." + DOMAIN),
+                "Authorization", List.of("Basic " + Base64.getEncoder().encodeToString("analyst:secret".getBytes(UTF_8))));
+        var abandoned = service.resolve(request(headers));
+        service.requestRejectedBeforeDispatch(abandoned.modifiedRequest());
+        assertThat(lifecycleStats.getAffinityHomeHits().getTotalCount()).isZero();
+
+        resolveAs("analyst", "acme." + DOMAIN, Map.of());
+        assertThat(lifecycleStats.getAffinityHomeHits().getTotalCount()).isEqualTo(1);
+    }
+
+    @Test
+    void legacyRoutingReadsMembershipWithoutLookingUpAffinityAndKeepsTheTenantGate()
+    {
+        enableTenantGate();
+        member("i-1", true);
+        probeSucceeds();
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        List<String> routingReads = new ArrayList<>();
+        database.setSqlLogger(new SqlLogger()
+        {
+            @Override
+            public void logAfterExecution(StatementContext context)
+            {
+                String sql = context.getRenderedSql();
+                if (sql.contains("FROM pool p") && sql.contains("transaction_backend")) {
+                    routingReads.add(sql);
+                }
+            }
+        });
+        try {
+            assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            expectTenantAuthChallenge(() -> resolveAs("unknown", "acme." + DOMAIN, Map.of()));
+            assertThat(routingReads).hasSize(2).allSatisfy(sql -> assertThat(sql).doesNotContain("pool_tenant_principal"));
+            assertThat(admissionCount()).isEqualTo(1);
+        }
+        finally {
+            database.setSqlLogger(NOP_SQL_LOGGER);
+        }
     }
 
     @Test
@@ -1334,6 +1423,9 @@ class TestPooledRouting
         headers.put("Host", List.of(host));
         RoutingTargetResponse response = service.resolve(
                 request(headers));
+        var context = service.captureRequestContext(response.modifiedRequest());
+        context.beforeDispatch();
+        service.recordDispatch(context);
         service.completeRequest(response.modifiedRequest());
         return response;
     }
