@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+import static io.trino.gateway.ha.transaction.PoolStore.trimSlashes;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -613,11 +614,6 @@ public class PoolLifecycleService
         catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }
-    }
-
-    private static String trimSlashes(String value)
-    {
-        return value.replaceAll("/+$", "");
     }
 
     private <T> T guarded(Supplier<T> action)

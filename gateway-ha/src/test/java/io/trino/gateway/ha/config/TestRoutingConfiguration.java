@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestRoutingConfiguration
 {
@@ -28,6 +29,23 @@ final class TestRoutingConfiguration
         assertThat(routingConfiguration.getAsyncTimeout()).isEqualTo(new Duration(2, MINUTES));
         assertThat(routingConfiguration.isForwardedHeadersEnabled()).isTrue();
         assertThat(routingConfiguration.getDefaultRoutingGroup()).isEqualTo("adhoc");
+        assertThat(routingConfiguration.isOrgAffinityPooledRoutingEnabled()).isFalse();
+        assertThat(routingConfiguration.getAffinityMaxMemoryPressure()).isEqualTo(0.85);
+        assertThat(routingConfiguration.getAffinityMemoryPressureExit()).isEqualTo(0.70);
+        assertThat(routingConfiguration.getAffinityMemoryOverloadConsecutiveSamples()).isEqualTo(2);
+    }
+
+    @Test
+    void affinityValidatesThresholdsAndSampleCount()
+    {
+        RoutingConfiguration routing = new RoutingConfiguration();
+        routing.setAffinityMaxMemoryPressure(0.7);
+        assertThatThrownBy(routing::validateAffinity).isInstanceOf(IllegalArgumentException.class);
+        routing.setAffinityMaxMemoryPressure(Double.NaN);
+        assertThatThrownBy(routing::validateAffinity).isInstanceOf(IllegalArgumentException.class);
+        routing.setAffinityMaxMemoryPressure(0.8);
+        routing.setAffinityMemoryOverloadConsecutiveSamples(0);
+        assertThatThrownBy(routing::validateAffinity).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

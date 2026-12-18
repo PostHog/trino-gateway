@@ -61,6 +61,20 @@ public final class BackendLoad
         return memoryPressure(stats.reservedQueryMemoryBytes(), stats.maxQueryMemoryBytes());
     }
 
+    /**
+     * External load supplies its dedicated raw sample. The built-in monitors supply their own
+     * reserved-to-maximum memory ratio when an external load source is absent.
+     */
+    public static OptionalDouble rawMemoryPressure(ClusterStats stats)
+    {
+        if (stats.externalLoad().isPresent()) {
+            return stats.externalLoad().orElseThrow().rawMemorySample()
+                    .map(sample -> OptionalDouble.of(sample.pressure()))
+                    .orElseGet(OptionalDouble::empty);
+        }
+        return memoryPressure(stats);
+    }
+
     private static OptionalDouble memoryPressure(OptionalLong reserved, OptionalLong max)
     {
         if (reserved.isEmpty() || max.isEmpty() || max.orElseThrow() <= 0) {

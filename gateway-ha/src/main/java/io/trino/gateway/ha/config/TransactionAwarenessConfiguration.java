@@ -251,6 +251,12 @@ public class TransactionAwarenessConfiguration
     {
         pool.validate(enabled, routing == null || routing.isForwardedHeadersEnabled());
         pool.validateHostnameSuffixes(routing == null ? Set.of() : routing.getHostnameSuffixToPool().keySet());
+        if (routing != null && routing.isOrgAffinityPooledRoutingEnabled()) {
+            routing.validateAffinity();
+            if (!enabled || !pool.isEnabled() || !pool.hasVerifiedTenantIdentity()) {
+                throw new IllegalArgumentException("Pooled affinity requires transaction awareness, pooled member lifecycle and a verified tenant identity source");
+            }
+        }
         if (!enabled) {
             return;
         }

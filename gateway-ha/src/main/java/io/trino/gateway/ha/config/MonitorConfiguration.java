@@ -45,7 +45,7 @@ public class MonitorConfiguration
 
     private String maxQueryMemoryMetricName;
 
-    // Optional load source for load-aware pooled routing. Empty disables it. See PrometheusClusterLoadSource.
+    // Optional load source for pooled routing. Empty disables it. See PrometheusClusterLoadSource.
     private String loadPrometheusUrl = "";
 
     private String loadQueuedQueriesQuery = "";
@@ -55,6 +55,8 @@ public class MonitorConfiguration
     private String loadReservedMemoryQuery = "";
 
     private String loadMaxMemoryQuery = "";
+    private String loadRawMemoryPressureQuery = "";
+    private String loadRawMemoryPressureTimestampQuery = "";
 
     private String loadWorkerCountQuery = "";
 
@@ -235,6 +237,26 @@ public class MonitorConfiguration
     public void setLoadMaxMemoryQuery(String loadMaxMemoryQuery)
     {
         this.loadMaxMemoryQuery = loadMaxMemoryQuery;
+    }
+
+    public String getLoadRawMemoryPressureQuery()
+    {
+        return loadRawMemoryPressureQuery;
+    }
+
+    public void setLoadRawMemoryPressureQuery(String loadRawMemoryPressureQuery)
+    {
+        this.loadRawMemoryPressureQuery = loadRawMemoryPressureQuery;
+    }
+
+    public String getLoadRawMemoryPressureTimestampQuery()
+    {
+        return loadRawMemoryPressureTimestampQuery;
+    }
+
+    public void setLoadRawMemoryPressureTimestampQuery(String loadRawMemoryPressureTimestampQuery)
+    {
+        this.loadRawMemoryPressureTimestampQuery = loadRawMemoryPressureTimestampQuery;
     }
 
     public String getLoadWorkerCountQuery()

@@ -214,7 +214,9 @@ Load is advisory, as health is:
 Statistics refresh at the interval `monitor.taskDelay`.
 
 The `JMX` monitor reads memory from the
-`trino.memory:type=ClusterMemoryPool,name=general` MBean when the flag is on. The
+`trino.memory:type=ClusterMemoryPool,name=general` MBean when load-aware routing
+or tenant affinity is enabled. The Prometheus load source supplies its own
+memory signals when configured. The
 `METRICS` monitor reads memory only when you set
 `monitor.reservedQueryMemoryMetricName` and `monitor.maxQueryMemoryMetricName`.
 Other monitors do not supply memory statistics. Trino exports the memory pool
@@ -271,7 +273,7 @@ Change the selectors and labels in the example to match your scrape setup.
   memory pressure is unknown.
 - `loadWorkerCountQuery` is optional. When configured, Gateway queries it in
   parallel with the other load queries. Worker counts normalize a health tier
-  only when every reporting member in that tier has a positive worker count; if
+  only when every reporting member in that tier has a positive worker count. If
   the worker query fails or omits any reporting member, query counts remain
   valid and the tier compares all reporting members in consistent raw load
   units. A series value of `0` marks that member unready (infinite load, not
@@ -279,18 +281,106 @@ Change the selectors and labels in the example to match your scrape setup.
   counts are never mixed in when the Prometheus load source is enabled.
 - A failed request, a timeout, an unexpected response, a value that is not a
   finite number at least `0`, or two series for one member makes the value
-  unknown. Gateway does not keep values from an earlier refresh.
+  unknown for that refresh. The tenant affinity overload latch can outlast a
+  missing raw-memory sample within the freshness bounds below.
 - When the source is set, load-aware routing uses only its values, not the load
   or memory from the monitor. Other features, such as the query count router
   and the UI, still use the values from the monitor.
-- The source is active only when `routing.loadAwarePooledRoutingEnabled` is
-  `true`. Gateway validates the queries when the URL is set. `loadQueryTimeout` must be shorter than `taskDelay`.
+- The source is active when either `routing.loadAwarePooledRoutingEnabled` or
+  `routing.orgAffinityPooledRoutingEnabled` is `true`. Gateway validates the queries when
+  the URL is set. `loadQueryTimeout` must be shorter than `taskDelay`.
 - The source has no authentication. Use it on a trusted network.
 - For a coordinator that reports, data is up to the scrape interval plus
   `taskDelay` old. An instant query returns the last sample within the lookback
-  window of the server (5 minutes by default in Prometheus). Gateway does not
-  check the sample age. If a coordinator stops reporting, its last value can
-  stay for that window.
+  window of the server (5 minutes by default in Prometheus). Legacy load
+  ordering uses that lookback. Tenant affinity checks the age of its source
+  scrape separately.
+
+### Tenant affinity
+
+```yaml
+routing:
+  orgAffinityPooledRoutingEnabled: true  # default false
+  affinityMaxMemoryPressure: 0.85
+  affinityMemoryPressureExit: 0.70
+  affinityMemoryOverloadConsecutiveSamples: 2
+```
+
+Tenant affinity requires transaction awareness, pooled member lifecycle, and the
+`TRINO_BASIC_PRINCIPAL` tenant identity source. Gateway resolves the same
+qualified Basic principal used for admission to its published tenant ID in the
+same database read as pool membership. Admission verifies the binding again
+inside its transaction. Gateway reselects once with a fresh snapshot if the binding
+changes before dispatch. A second binding change returns a retryable 503.
+Service credentials follow their published routing anchor. The coordinator
+still authenticates the forwarded credential. An empty lane returns 503.
+When a lane is serving, pools with tenant admission enabled require a mapped,
+admitted Basic principal. Pools with tenant admission disabled use existing
+load or health ordering for unbound Basic principals.
+
+Gateway ranks healthy, active members with rendezvous hashing over the tenant
+and member instance IDs. Members with unhealthy cached status or explicit
+zero-worker observations follow the healthy tier as availability retry
+fallbacks in rendezvous order. Missing worker counts leave members eligible for
+the healthy tier. Memory spillover operates within that tier. Canary requests use the same tenant
+ID and rank only the members in the canary revision. Query continuations and
+statements in an open transaction keep their durable coordinator binding.
+
+The first eligible member is the home. Gateway places the second member first
+only when the home is overloaded and the second member has recovered and
+reports memory below the exit threshold. All other memory conditions keep the
+home first. Raw memory pressure can move a tenant only one hop, bounding its
+memory-driven placement to two members. CPU and queue depth play no part in
+that choice, so CPU throttling or queueing cannot spread a tenant across
+coordinators and multiply its per-coordinator CPU budget.
+Availability rejections before dispatch can move down the ranked list within
+`maxPreDispatchCandidates` for each selection.
+
+The thresholds must lie strictly between zero and one, with exit below enter.
+Each Gateway enters overload after consecutive fresh samples strictly above
+the enter threshold and exits after consecutive fresh samples strictly below
+the exit threshold. Missing samples break the streak and preserve a latched
+overload while the last usable sample and the monitor snapshot remain fresh.
+A monitoring gap beyond twice `monitor.taskDelay` clears the previous overload
+state. With fresh scrapes and the defaults, overload entry takes about two
+monitor intervals (about two minutes). Gateway replicas can converge at
+different refresh times. Choose the monitor and scrape intervals for the
+desired response time.
+
+When enabling tenant affinity with a Prometheus load source, configure both
+`monitor.loadRawMemoryPressureQuery` and `monitor.loadRawMemoryPressureTimestampQuery`.
+The first returns reserved
+query memory divided by maximum query memory. The second returns the oldest
+scrape timestamp of the inputs to that ratio, in epoch seconds. Use
+`timestamp()` on the source series before combining them. Both queries must
+return one series per `backend`. Gateway evaluates them at the same time and
+counts each strictly newer scrape once. The maximum scrape age is the larger
+of two minutes and twice `monitor.taskDelay` plus 90 seconds. A missing sample
+cannot qualify a backend as a spillover target. Built-in monitors supply
+their own reserved-to-maximum memory ratio only when no external Prometheus
+load source is configured. Queue depth and running query counts never enter
+the tenant affinity decision.
+
+`TransactionLifecycleStats` exports counters for home hits, memory pressure
+spillovers, unavailable-primary spillovers, and routing back to a pressured
+home when its successor is unsuitable. These counters record dispatched
+requests. A background task publishes bounded per-tenant memory spillover
+counters. Eviction removes the metric and resets its count if that tenant
+spills again. See [transaction lifecycle diagnostics](operation.md#transaction-lifecycle-diagnostics).
+
+`TenantAffinityActiveClusters` reports the number of distinct coordinator
+incarnations holding each tenant's unfinished queries, open transactions, or
+unresolved submissions. A background task reads the shared ledger and exports
+gauges for up to 128 tenants with the most active clusters. It preserves the
+last successful snapshot and reports its age if a read fails. Gauges disappear
+when their tenant's work settles and the next read succeeds. The gauge covers
+work admitted with tenant affinity since the schema upgrade. Tenant hashes are keyed per Gateway process and are
+stable within that process. Use aggregate counters for comparisons across
+replicas or restarts.
+
+Apply the affinity schema migrations before enabling the feature on deployments
+that run migrations separately. The admission table change and concurrent
+index build use bounded lock waits.
 
 ### Canary lane
 
@@ -479,12 +569,11 @@ that issued its challenge. Gateway's shared handshake binding is constrained to
 the Host-selected pool; an unavailable or invalid binding requires
 reauthentication, not an arbitrary cookie-selected coordinator.
 
-This transport affinity does **not** provide OAuth/Bearer query admission through
-the current pooled tenant adapter. That adapter derives one Basic credential
-principal, qualified exactly as the coordinator will qualify it, and performs a
-deny-only lookup in controller-published tenant bindings. The coordinator verifies
-the credential and authorization. UI OAuth login, a Bearer claim, or handshake
-pinning does not supply a verified Basic principal to that restriction.
+Tenant admission derives a Basic principal, qualifies it as the coordinator
+would, and performs a deny-only lookup in controller-published tenant bindings.
+The coordinator verifies the credential and authorization. Pooled SQL uses
+Basic credentials for statement ownership. Browser sessions and OAuth
+handshake pins remain separate from statement ownership.
 
 ### Forwarding URLs and trust
 

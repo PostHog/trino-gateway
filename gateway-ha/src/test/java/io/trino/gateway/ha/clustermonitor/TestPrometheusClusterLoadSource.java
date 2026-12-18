@@ -57,6 +57,22 @@ final class TestPrometheusClusterLoadSource
     }
 
     @Test
+    void keepsAcceptingLegacyLoadValuesWithNonnumericTimestamps()
+    {
+        prometheus.respond("queued", () -> json(victoriaMetricsVector("b1", "3").replace("1700000000", "\"1700000000\"")));
+        prometheus.vector("running", Map.of("b1", "4"));
+        ClusterStats stats = source(configuration(false)).enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
+        assertThat(stats.externalLoad().orElseThrow().queuedQueryCount()).hasValue(3);
+    }
+
+    @Test
+    void affinityRequiresBothRawQueriesWithAnExternalSource()
+    {
+        assertThatThrownBy(() -> new PrometheusClusterLoadSource(httpClient, configuration(true), true, true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("loadRawMemoryPressureQuery");
+    }
+
+    @Test
     void enrichesEachBackendFromItsSeriesAndKeepsHealth()
     {
         prometheus.vector("queued", Map.of("b1", "3", "b2", "0"));
@@ -80,6 +96,63 @@ final class TestPrometheusClusterLoadSource
         ClusterStats b2 = stats.get(1);
         assertThat(b2.trinoStatus()).isEqualTo(TrinoStatus.UNHEALTHY);
         assertThat(BackendLoad.load(b2)).isEqualTo(0 + 4 * 1.9);
+    }
+
+    @Test
+    void aConfiguredRawPressureIsIndependentOfLegacyPressureAndRemainsUnknownOnFailure()
+    {
+        MonitorConfiguration configuration = configuration(true);
+        configuration.setLoadRawMemoryPressureQuery("raw");
+        configuration.setLoadRawMemoryPressureTimestampQuery("timestamp");
+        prometheus.vector("reserved", Map.of("b1", "9500"));
+        prometheus.vector("max", Map.of("b1", "10000"));
+        prometheus.vector("raw", Map.of("b1", "0.20"));
+        prometheus.vector("timestamp", Map.of("b1", "1700000000"));
+        List<ClusterStats> health = List.of(health("b1", TrinoStatus.HEALTHY));
+        ClusterStats stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
+        assertThat(stats.externalLoad().orElseThrow().rawMemorySample())
+                .contains(new ExternalLoad.RawMemorySample(0.20, 1700000000123L, 1700000000000L));
+
+        prometheus.respond("raw", () -> json(victoriaMetricsVector("b1", "0.20").replace("1700000000", "\"1700000000\"")));
+        stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
+
+        prometheus.respond("raw", () -> new MockResponse().setResponseCode(503));
+        stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
+
+        configuration.setLoadRawMemoryPressureQuery("");
+        configuration.setLoadRawMemoryPressureTimestampQuery("");
+        stats = source(configuration).enrich(health).getFirst();
+        assertThat(BackendLoad.memoryPressure(stats)).hasValue(0.95);
+        assertThat(BackendLoad.rawMemoryPressure(stats)).isEmpty();
+    }
+
+    @Test
+    void affinityCanReadRawPressureWithoutQueueAndRunningQueries()
+            throws InterruptedException
+    {
+        MonitorConfiguration configuration = configuration(false);
+        configuration.setLoadQueuedQueriesQuery("");
+        configuration.setLoadRunningQueriesQuery("");
+        configuration.setLoadRawMemoryPressureQuery("raw");
+        assertThatThrownBy(() -> new PrometheusClusterLoadSource(httpClient, configuration, false, true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("loadRawMemoryPressureTimestampQuery");
+        configuration.setLoadRawMemoryPressureTimestampQuery("timestamp");
+        prometheus.vector("raw", Map.of("b1", "0.20"));
+        prometheus.vector("timestamp", Map.of("b1", "1700000000"));
+        PrometheusClusterLoadSource source = new PrometheusClusterLoadSource(httpClient, configuration, false, true);
+        ClusterStats stats = source.enrich(List.of(health("b1", TrinoStatus.HEALTHY))).getFirst();
+        assertThat(BackendLoad.rawMemoryPressure(stats)).hasValue(0.20);
+        assertThat(prometheus.requestCount()).isEqualTo(2);
+        String first = prometheus.takeRequestBody();
+        String second = prometheus.takeRequestBody();
+        assertThat(first).matches("query=(raw|timestamp)&time=[0-9]+\\.[0-9]{3}");
+        assertThat(second).matches("query=(raw|timestamp)&time=[0-9]+\\.[0-9]{3}")
+                .endsWith(first.substring(first.indexOf("&time=")));
     }
 
     @Test

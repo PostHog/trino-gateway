@@ -295,6 +295,9 @@ routing:
   loadAwarePooledRoutingEnabled: true   # default false
 ```
 
+To route new pooled statements by canonical tenant, see
+[tenant affinity](pooled-routing.md#tenant-affinity).
+
 ### Configure logging <a name="logging">
 
 To configure the logging level for various classes, specify the path to the
@@ -673,17 +676,19 @@ Other timeout parameters are not applicable to the JDBC connection.
 
 #### Prometheus load source
 
-Load-aware pooled routing can read load from a Prometheus-compatible HTTP API.
+Pooled routing can read load from a Prometheus-compatible HTTP API.
 The monitor type still decides health. An empty `loadPrometheusUrl` disables it.
-It is active only when `routing.loadAwarePooledRoutingEnabled` is `true`.
+The source runs when either load-aware ordering or tenant affinity is enabled.
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `monitor.loadPrometheusUrl` | empty | Base URL. Gateway sends `POST <base>/api/v1/query` with a form body. |
-| `monitor.loadQueuedQueriesQuery` | empty | PromQL for queued queries. Required when the URL is set. |
-| `monitor.loadRunningQueriesQuery` | empty | PromQL for running queries. Required when the URL is set. |
+| `monitor.loadQueuedQueriesQuery` | empty | PromQL for queued queries. Required with load-aware ordering. With affinity alone, set both query counts or omit both. |
+| `monitor.loadRunningQueriesQuery` | empty | PromQL for running queries. Required with load-aware ordering. With affinity alone, set both query counts or omit both. |
 | `monitor.loadReservedMemoryQuery` | empty | PromQL for reserved query memory in bytes. Optional. |
 | `monitor.loadMaxMemoryQuery` | empty | PromQL for maximum query memory in bytes. Optional. |
+| `monitor.loadRawMemoryPressureQuery` | empty | PromQL for reserved divided by maximum query memory. Required with the raw memory timestamp query when tenant affinity and this source are enabled. |
+| `monitor.loadRawMemoryPressureTimestampQuery` | empty | PromQL returning the oldest source scrape timestamp for the raw memory ratio, in epoch seconds per backend. |
 | `monitor.loadWorkerCountQuery` | empty | PromQL for active worker count per backend. Optional. Used for same-unit per-worker normalization when every reporting member in the tier reports positive workers. |
 | `monitor.loadQueryTimeout` | `5s` | Maximum wait for all queries in one refresh. Must be shorter than `taskDelay`. |
 

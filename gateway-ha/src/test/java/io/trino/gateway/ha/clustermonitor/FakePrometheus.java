@@ -29,6 +29,8 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Fake Prometheus HTTP API. Each query name maps to a response. Unknown queries return an empty vector.
@@ -96,7 +98,12 @@ public final class FakePrometheus
 
     public void vector(String query, Map<String, String> valueByBackend)
     {
-        responses.put(query, () -> vectorResponse(valueByBackend));
+        vector(query, 1700000000.123, valueByBackend);
+    }
+
+    public void vector(String query, double timestampSeconds, Map<String, String> valueByBackend)
+    {
+        responses.put(query, () -> vectorResponse(timestampSeconds, valueByBackend));
     }
 
     public void respond(String query, Supplier<MockResponse> response)
@@ -109,10 +116,21 @@ public final class FakePrometheus
         return requests.get();
     }
 
+    String takeRequestBody()
+            throws InterruptedException
+    {
+        return requireNonNull(server.takeRequest(1, SECONDS), "expected a Prometheus request").getUtf8Body();
+    }
+
     public static MockResponse vectorResponse(Map<String, String> valueByBackend)
     {
+        return vectorResponse(1700000000.123, valueByBackend);
+    }
+
+    private static MockResponse vectorResponse(double timestampSeconds, Map<String, String> valueByBackend)
+    {
         String result = valueByBackend.entrySet().stream()
-                .map(entry -> "{\"metric\":{\"backend\":\"%s\",\"job\":\"trino\"},\"value\":[1700000000.123,\"%s\"]}".formatted(entry.getKey(), entry.getValue()))
+                .map(entry -> "{\"metric\":{\"backend\":\"%s\",\"job\":\"trino\"},\"value\":[%s,\"%s\"]}".formatted(entry.getKey(), timestampSeconds, entry.getValue()))
                 .collect(Collectors.joining(","));
         return json("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[" + result + "]}}");
     }

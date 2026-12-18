@@ -7,6 +7,7 @@ backend authentication or any timing property.
 """
 
 import base64
+import hashlib
 import json
 import selectors
 import subprocess
@@ -387,6 +388,91 @@ class PoolLifecycleContract(unittest.TestCase):
             # The predecessor's epoch cannot mutate the pool any more.
             self.refused(self.configure(api, epoch, "configure-stale"), "POOL_STALE_EPOCH")
             self.assertEqual(self.successful(api("", replica=1))["controllerEpoch"], epoch + 1)
+
+    def test_tenant_affinity_agrees_across_replicas_and_keeps_durable_pins(self):
+        tenant = "tenant-42"
+        pool = {**POOL_CONFIG, "tenantIdentitySource": "TRINO_BASIC_PRINCIPAL",
+                "hostQualificationDomains": ["example.test"], "excludedHostLabels": ["trino"]}
+        routing = {"orgAffinityPooledRoutingEnabled": True,
+                   "hostnameToPool": {host: POOL for host in ("localhost", "acme.example.test", "trino.example.test")}}
+        database = {}
+        with local_gateways(pool=pool, routing=routing, backend_names=MEMBERS[:3], database=database) as (gateways, backends, token):
+            api = self.pool_api(gateways, token)
+            epoch = 3
+            self.successful(self.configure(api, epoch, "configure", tenantAdmissionEnabled=True))
+            members = {backend.state.identity: self.bootstrap(api, backend, epoch, "boot-" + backend.state.identity)
+                       for backend in backends}
+            self.successful(api(f"/tenants/{tenant}/principals", "PUT", {
+                "operationId": "publish-principals", "stepId": "principals", "controllerEpoch": epoch,
+                "ownerIdentity": self.OWNER, "revision": "r-1", "principals": ["acme", "acme.root", "acme.analyst"]}))
+            subprocess.run(database["psql"] + ["-c", """
+                UPDATE pool_tenant_admission
+                SET state = 'ADMITTED', admitted_revision = 'r-1', publication_id = 'fixture-publication'
+                WHERE pool_id = 'cell' AND tenant = 'tenant-42'
+            """], check=True)
+            ranked = sorted(members, key=lambda member: hashlib.sha256(
+                f"trino-pool-affinity:v1:{tenant}:{member}".encode()).digest()[:8], reverse=True)
+            by_coordinator = {backend.state.coordinator_id: backend.state.identity for backend in backends}
+
+            def credential(user, host):
+                auth = base64.b64encode(f"{user}:disposable".encode()).decode()
+                return [("Authorization", "Basic " + auth), ("Host", host)]
+
+            def submit(replica, sql, headers, expected):
+                response = request(gateways[replica] + "/v1/statement", "POST", sql, headers)
+                self.assertEqual(response.status, 200, response.body)
+                self.assertEqual(by_coordinator[response.json()["id"].rsplit("_", 1)[1]], expected)
+                return response
+
+            def wait_for_active_clusters(expected):
+                deadline = time.monotonic() + 10
+                while True:
+                    gauges = []
+                    for gateway in gateways:
+                        metrics = request(gateway + "/metrics")
+                        self.assertEqual(metrics.status, 200, metrics.body)
+                        gauges.append([float(line.split()[-1]) for line in metrics.body.decode().splitlines()
+                                       if not line.startswith("#") and "TenantAffinityActiveClusters" in line])
+                    if gauges == [expected, expected]:
+                        return
+                    self.assertLess(time.monotonic(), deadline, gauges)
+                    time.sleep(0.1)
+
+            for replica in (0, 1):
+                for user, host in (("root", "acme.example.test"), ("acme.analyst", "trino.example.test"),
+                                   ("svc_" + "a" * 24, "acme.example.test")):
+                    pages = finish(submit(replica, "SELECT 1", credential(user, host), ranked[0]), gateways[replica])
+                    self.assertTrue(all(page.status == 200 for page in pages))
+
+            auth = credential("root", "acme.example.test")
+            started = submit(0, "START TRANSACTION", auth, ranked[0])
+            transaction, = started.values("X-Trino-Started-Transaction-Id")
+            self.assertTrue(all(page.status == 200 for page in finish(started, gateways[0])))
+            inside = auth + [("X-Trino-Transaction-Id", transaction)]
+            pending = submit(0, "SELECT 2", inside, ranked[0])
+            self.successful(api("/members/" + ranked[0] + "/drain", "POST", {
+                "operationId": "drain-home", "stepId": "drain", "controllerEpoch": epoch, "ownerIdentity": self.OWNER,
+                "expectedGeneration": members[ranked[0]]["generation"]}, replica=1))
+
+            independent = submit(1, "SELECT 3", auth, ranked[1])
+            wait_for_active_clusters([2])
+            self.assertTrue(all(page.status == 200 for page in finish(independent, gateways[1])))
+            wait_for_active_clusters([1])
+
+            continuation = request(through_gateway(pending.json()["nextUri"], gateways[1]))
+            self.assertEqual(continuation.status, 200, continuation.body)
+            self.assertEqual(continuation.json()["id"], pending.json()["id"])
+            self.assertTrue(all(page.status == 200 for page in finish(continuation, gateways[1])))
+            self.assertTrue(all(page.status == 200 for page in finish(submit(1, "COMMIT", inside, ranked[0]), gateways[1])))
+            wait_for_active_clusters([])
+
+            metrics = request(gateways[1] + "/metrics")
+            self.assertEqual(metrics.status, 200, metrics.body)
+            samples = [line for line in metrics.body.decode().splitlines() if not line.startswith("#")]
+            for metric, expected in (("AffinityHomeHits", 3), ("AffinityUnavailablePrimarySpillovers", 1)):
+                counts = [float(line.split()[-1]) for line in samples if "TransactionLifecycleStats" in line and metric in line]
+                self.assertEqual(counts, [expected])
+            self.assertFalse(any("TenantAffinitySpilloverStats" in line for line in samples))
 
     def test_transactions_and_continuations_stay_pinned_while_a_member_drains(self):
         with local_gateways(pool=POOL_CONFIG, backend_names=MEMBERS[:3]) as (gateways, backends, token):

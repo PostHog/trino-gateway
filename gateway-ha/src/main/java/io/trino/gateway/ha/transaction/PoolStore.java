@@ -22,6 +22,7 @@ import io.trino.gateway.ha.persistence.GatewayDatabase;
 import jakarta.annotation.Nullable;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.statement.Query;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -403,9 +404,15 @@ public final class PoolStore
     public record OperationHistory(int protocolVersion, String operationId, List<OperationStep> steps) {}
 
     /**
-     * An eligible routing candidate: ACTIVE in the authoritative store.
+     * A member in an advisory routing snapshot. Only ACTIVE candidates can admit new work.
      */
-    public record Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead) {}
+    public record Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead, boolean active)
+    {
+        public Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead)
+        {
+            this(backendName, incarnation, instanceId, url, configRevision, lead, true);
+        }
+    }
 
     // ------------------------------------------------------------------------------------------------
     // Pool configuration
@@ -1351,23 +1358,60 @@ public final class PoolStore
      */
     public PoolRouting routing(String poolId)
     {
+        return routing(poolId, false, null);
+    }
+
+    PoolRouting affinityRouting(String poolId, @Nullable String principal)
+    {
+        return routing(poolId, true, principal);
+    }
+
+    private PoolRouting routing(String poolId, boolean affinity, @Nullable String principal)
+    {
         return jdbi.withHandle(handle -> {
             List<Candidate> candidates = new ArrayList<>();
             boolean[] pooled = {false};
+            boolean[] tenantAdmissionEnabled = {false};
             String[] canaryRevision = {""};
-            handle.createQuery(
+            String[] tenant = {null};
+            boolean[] ambiguousTenant = {false};
+            Query routing = handle.createQuery(
                             """
-                            SELECT p.api_mode, p.canary_revision,
-                              b.current_name, b.incarnation, b.instance_id, b.backend_url, b.config_revision, b.lead
+                            SELECT p.api_mode, p.canary_revision, p.tenant_admission_enabled,
+                              b.current_name, b.incarnation, b.instance_id, b.backend_url, b.config_revision, b.lead, b.state
+                              %s
                             FROM pool p
+                            %s
                             LEFT JOIN transaction_backend b
-                              ON b.pool_id = p.pool_id AND b.state = 'ACTIVE' AND b.current_name IS NOT NULL
+                              ON b.pool_id = p.pool_id AND b.current_name IS NOT NULL
+                              AND (b.state = 'ACTIVE' OR (:includeUnavailable AND b.state IN ('DRAINING', 'SUSPECT')))
                             WHERE p.pool_id = :pool
-                            """).bind("pool", poolId)
-                    .map((rs, _) -> {
+                            """.formatted(
+                                    affinity ? ", binding.tenant, binding.ambiguous" : "",
+                                    affinity
+                                            ? """
+                                              LEFT JOIN LATERAL (
+                                                SELECT min(tenant) AS tenant, count(DISTINCT tenant) > 1 AS ambiguous
+                                                FROM pool_tenant_principal
+                                                WHERE pool_id = p.pool_id AND principal IN (:principal, :anchor)
+                                              ) binding ON true
+                                              """
+                                            : ""))
+                    .bind("pool", poolId)
+                    .bind("includeUnavailable", affinity);
+            if (affinity) {
+                routing.bind("principal", principal)
+                        .bind("anchor", principal == null ? null : TenantPrincipals.serviceRoutingAnchor(principal).orElse(null));
+            }
+            routing.map((rs, _) -> {
                         // Every row repeats the pool columns.
                         pooled[0] = "POOLED".equals(rs.getString("api_mode"));
+                        tenantAdmissionEnabled[0] = rs.getBoolean("tenant_admission_enabled");
                         canaryRevision[0] = rs.getString("canary_revision");
+                        if (affinity) {
+                            tenant[0] = rs.getString("tenant");
+                            ambiguousTenant[0] = rs.getBoolean("ambiguous");
+                        }
                         String name = rs.getString("current_name");
                         return name == null
                                 ? Optional.<Candidate>empty()
@@ -1377,28 +1421,40 @@ public final class PoolStore
                                 rs.getString("instance_id"),
                                 rs.getString("backend_url"),
                                 Objects.requireNonNullElse(rs.getString("config_revision"), ""),
-                                rs.getBoolean("lead")));
+                                rs.getBoolean("lead"),
+                                "ACTIVE".equals(rs.getString("state"))));
                     })
                     .forEach(candidate -> candidate.ifPresent(candidates::add));
             if (!pooled[0]) {
                 return new PoolRouting(false, List.of(), "");
             }
-            return new PoolRouting(true, List.copyOf(candidates), canaryRevision[0]);
+            return new PoolRouting(true, List.copyOf(candidates), canaryRevision[0], tenantAdmissionEnabled[0], tenant[0], ambiguousTenant[0]);
         });
     }
 
     /**
-     * An advisory routing snapshot: pool mode, the members that were ACTIVE when it was read, and the
-     * canary build of the pool.
+     * An advisory routing snapshot with the pool mode, candidates, and canary revision. Affinity
+     * snapshots also include draining and suspect members to identify unavailable homes in metrics.
      */
-    public record PoolRouting(boolean pooled, List<Candidate> candidates, String canaryRevision)
+    public record PoolRouting(
+            boolean pooled,
+            List<Candidate> candidates,
+            String canaryRevision,
+            boolean tenantAdmissionEnabled,
+            @Nullable String tenant,
+            boolean ambiguousTenant)
     {
+        public PoolRouting(boolean pooled, List<Candidate> candidates, String canaryRevision)
+        {
+            this(pooled, candidates, canaryRevision, false, null, false);
+        }
+
         /**
          * The same snapshot with only the members that run this revision, leads included.
          */
         public PoolRouting onRevision(String revision)
         {
-            return new PoolRouting(pooled, candidates.stream().filter(candidate -> candidate.configRevision().equals(revision)).toList(), canaryRevision);
+            return new PoolRouting(pooled, candidates.stream().filter(candidate -> candidate.configRevision().equals(revision)).toList(), canaryRevision, tenantAdmissionEnabled, tenant, ambiguousTenant);
         }
 
         /**
@@ -1406,7 +1462,7 @@ public final class PoolStore
          */
         public PoolRouting withoutLeads()
         {
-            return new PoolRouting(pooled, candidates.stream().filter(candidate -> !candidate.lead()).toList(), canaryRevision);
+            return new PoolRouting(pooled, candidates.stream().filter(candidate -> !candidate.lead()).toList(), canaryRevision, tenantAdmissionEnabled, tenant, ambiguousTenant);
         }
     }
 
@@ -2148,7 +2204,7 @@ public final class PoolStore
         }
     }
 
-    private static String trimSlashes(String value)
+    static String trimSlashes(String value)
     {
         return value.replaceAll("/+$", "");
     }

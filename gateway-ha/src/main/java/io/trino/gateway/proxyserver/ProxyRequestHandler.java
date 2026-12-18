@@ -294,6 +294,7 @@ public class ProxyRequestHandler
         Request request = requestBuilder.setRequestTimeout(remaining).setIdleTimeout(remaining).build();
         context.beforeDispatch();
         FluentFuture<ProxyResponse> backend = executeHttp(request);
+        transactionAwareness.recordDispatch(context);
         if (oauth2RoutingEnabled) {
             backend = backend.transform(response -> recordOAuth2Challenge(request.getUri(), response), executor);
         }

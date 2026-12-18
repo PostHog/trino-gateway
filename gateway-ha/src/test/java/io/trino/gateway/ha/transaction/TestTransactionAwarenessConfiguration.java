@@ -14,14 +14,32 @@
 package io.trino.gateway.ha.transaction;
 
 import io.trino.gateway.ha.config.DataStoreConfiguration;
+import io.trino.gateway.ha.config.RoutingConfiguration;
 import io.trino.gateway.ha.config.TransactionAwarenessConfiguration;
 import org.junit.jupiter.api.Test;
 
+import static io.trino.gateway.ha.config.PoolLifecycleConfiguration.TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestTransactionAwarenessConfiguration
 {
+    @Test
+    void validatesAffinityOnlyWhenEnabledAndRequiresThePool()
+    {
+        TransactionAwarenessConfiguration config = new TransactionAwarenessConfiguration();
+        RoutingConfiguration routing = new RoutingConfiguration();
+        routing.setAffinityMemoryPressureExit(0.90);
+        config.validate(null, routing);
+        routing.setOrgAffinityPooledRoutingEnabled(true);
+        assertThatThrownBy(() -> config.validate(null, routing)).hasMessageContaining("affinityMemoryPressureExit");
+
+        routing.setAffinityMemoryPressureExit(0.70);
+        config.setEnabled(true);
+        config.getPool().setTenantIdentitySource(TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL);
+        assertThatThrownBy(() -> config.validate(null, routing)).hasMessageContaining("pooled member lifecycle");
+    }
+
     @Test
     void testDisabledConfigurationPreservesUpstreamDefaults()
     {

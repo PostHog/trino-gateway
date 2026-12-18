@@ -205,6 +205,34 @@ counters under `io_trino_gateway_ha_transaction_name_TransactionLifecycleStats_`
 | `BlockedDrainObservations` | Draining members with nonzero obligations observed in member-list or obligation reads. |
 | `LedgerRowsDeleted` | Settled ledger rows deleted by ledger retention on this process. |
 | `LedgerRetentionFailures` | Ledger retention runs that stopped on a failure; the next run retries. |
+| `AffinityHomeHits` | Affinity submissions dispatched to their rendezvous home. |
+| `AffinityMemoryPressureSpillovers` | Affinity submissions dispatched to the one-hop memory spillover target. |
+| `AffinityUnavailablePrimarySpillovers` | Affinity submissions dispatched away from an unavailable home. |
+| `AffinityPressuredFallbacks` | Affinity submissions dispatched to a pressured first choice when its successor was unsuitable. |
+| `AffinityTenantSpilloverEvictions` | Per-tenant spillover counters removed to bound the exported series. |
+| `AffinityTenantSpilloverSamplesDropped` | Per-tenant spillover observations dropped by bounded collection. The aggregate counter includes them. |
+| `AffinityStaleNoSpills` | Affinity dispatches where an expired monitor snapshot or memory sample prevented spillover. |
+| `AffinityMissingRawSamples` | Healthy member observations without a usable raw memory sample. |
+| `AffinityBindingChanges` | Pre-dispatch admissions rejected when the tenant binding changed. |
+| `AffinityTenantRejections` | New affinity-path submissions rejected by the tenant gate, including unmapped and ambiguous principals. |
+| `AffinityLocalityReadFailures` | Background reads that failed and retained the last active-cluster snapshot. |
+
+The same prefix exposes the gauges `AffinityLatchedMembers` for the last
+monitor refresh and `AffinityLocalitySnapshotAgeSeconds` for the last successful
+ledger snapshot. The snapshot age is `-1` until the first successful read.
+Separate dynamic metrics expose `TenantAffinityActiveClusters` gauges and
+`TenantAffinitySpilloverStats` counters for up to 128 tenants each. Airlift
+includes the process-keyed tenant hash in the metric name. Spillover counters
+are published periodically and can reset on eviction. Use the fixed-name
+counter for fleet-wide rates.
+
+```promql
+sum(rate(io_trino_gateway_ha_transaction_name_TransactionLifecycleStats_AffinityMemoryPressureSpillovers[5m]))
+```
+
+```promql
+max({__name__=~"io_trino_gateway_ha_transaction_.*TenantAffinityActiveClusters.*_ActiveClusters"})
+```
 
 These counters describe observations on each Gateway process, not distinct queries,
 current obligations, or completed state transitions. Retries and repeated polls can
@@ -215,7 +243,9 @@ current authoritative counts; never use these counters to authorize retirement.
 
 Diagnostic logs use the fixed reasons `EXECUTING_RESULT_NOT_FOUND`,
 `MARK_UNCERTAIN_SUCCEEDED`, `MARK_UNCERTAIN_FAILED`, `ADMISSION_SUPERSEDED`, and
-`POOL_DRAIN_BLOCKED`, plus `LEDGER_RETENTION` and `LEDGER_RETENTION_FAILED` for ledger retention. `ADMISSION_SUPERSEDED` carries `source=request` or `source=sweep`.
+`POOL_DRAIN_BLOCKED`, plus `LEDGER_RETENTION` and `LEDGER_RETENTION_FAILED` for ledger retention.
+Affinity locality read failures have a separate rate-limited warning.
+`ADMISSION_SUPERSEDED` carries `source=request` or `source=sweep`.
 Each reason has an independent limit of one log per 30 seconds per process; counters
 remain unsampled. Logs include admission/query/incarnation identifiers or member
 obligation counts, but not SQL, credentials, transaction identifiers, result
@@ -339,6 +369,11 @@ has no statement timeout; on a large ledger the build takes a while and waits fo
 older open transactions, but does not block writes. If a build is interrupted, the
 next startup repairs the failed migration record and the script rebuilds all four
 indexes, replacing an invalid one. The indexes add a small write cost to queries and transaction statements.
+
+Migration V19 builds the partial index for open transaction bindings concurrently.
+It can wait for open transactions without blocking ledger writes. Apply it ahead
+of the new Gateway binary using the release artifact's `MigrateFromEnvironment`
+entry point, which runs and records pending Flyway migrations in order.
 
 ## Trino Gateway health endpoints
 

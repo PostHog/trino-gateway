@@ -18,6 +18,7 @@ import io.airlift.http.client.HttpClientConfig;
 import io.airlift.http.client.StringResponseHandler.StringResponse;
 import io.airlift.http.client.jetty.JettyHttpClient;
 import io.trino.gateway.ha.clustermonitor.ClusterStats;
+import io.trino.gateway.ha.clustermonitor.ExternalLoad;
 import io.trino.gateway.ha.clustermonitor.FakePrometheus;
 import io.trino.gateway.ha.clustermonitor.PrometheusClusterLoadSource;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
@@ -36,6 +37,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import okhttp3.mockwebserver.MockResponse;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.statement.SqlLogger;
+import org.jdbi.v3.core.statement.StatementContext;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -48,6 +51,7 @@ import org.testcontainers.containers.JdbcDatabaseContainer;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
@@ -55,11 +59,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
@@ -67,6 +74,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.jdbi.v3.core.statement.SqlLogger.NOP_SQL_LOGGER;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 import static org.mockito.ArgumentMatchers.any;
@@ -100,6 +108,7 @@ class TestPooledRouting
     private PoolStore pools;
     private HaGatewayConfiguration configuration;
     private TransactionAwarenessService service;
+    private TransactionLifecycleStats lifecycleStats;
     private GatewayBackendManager backendManager;
     private RoutingManager routingManager;
     private HttpClient httpClient;
@@ -133,7 +142,7 @@ class TestPooledRouting
         for (String version : new String[] {
                 "V7__transaction_awareness.sql", "V8__backend_incarnation_history.sql", "V9__query_capabilities.sql",
                 "V10__drain_obligation_indexes.sql", "V11__cell_rollout_operations.sql", "V12__pool_member_lifecycle.sql",
-                "V13__pool_tenant_principals.sql", "V17__pool_canary_lead.sql",
+                "V13__pool_tenant_principals.sql", "V17__pool_canary_lead.sql", "V18__affinity_tenant_admissions.sql",
         }) {
             try (var migration = requireNonNull(getClass().getResourceAsStream("/postgresql/" + version))) {
                 String sql = new String(migration.readAllBytes(), StandardCharsets.UTF_8);
@@ -184,7 +193,8 @@ class TestPooledRouting
         selector = mock(RoutingGroupSelector.class);
         when(selector.findRoutingDestination(any())).thenReturn(new RoutingSelectorResponse(POOL));
         when(routingManager.getBackEndHealth(anyString())).thenReturn(Optional.of(TrinoStatus.HEALTHY));
-        service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, new TransactionLifecycleStats());
+        lifecycleStats = new TransactionLifecycleStats();
+        service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, lifecycleStats);
         service.setRoutingManager(routingManager);
         pools.configurePool(
                 POOL,
@@ -627,6 +637,359 @@ class TestPooledRouting
 
     // --------------------------------------------------------------------------------------------
     // Deny-only tenant admission restriction
+
+    @Test
+    void tenantAffinityUsesThePublishedTenantAcrossLoginsAndIgnoresQuotaQueues()
+            throws Exception
+    {
+        // Keep the legacy queue-sensitive scorer available for operational logins.
+        configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        member("i-2", true);
+        member("i-3", true);
+        probeSucceeds();
+        publishPrincipals("org-42", "acme", "acme.root", "acme.analyst", "acme.user");
+        admitTenant("org-42");
+        try (FakePrometheus prometheus = new FakePrometheus();
+                JettyHttpClient client = new JettyHttpClient(new HttpClientConfig())) {
+            prometheus.vector("queued", Map.of("backend-i-1", "4", "backend-i-2", "0", "backend-i-3", "100"));
+            prometheus.vector("running", Map.of("backend-i-1", "2", "backend-i-2", "0", "backend-i-3", "10"));
+            prometheus.vector("reserved", Map.of("backend-i-1", "20", "backend-i-2", "20", "backend-i-3", "95"));
+            prometheus.vector("max", Map.of("backend-i-1", "100", "backend-i-2", "100", "backend-i-3", "100"));
+            double now = System.currentTimeMillis() / 1000.0;
+            prometheus.vector("raw", now, Map.of("backend-i-1", "0.20", "backend-i-2", "0.20", "backend-i-3", "0.20"));
+            prometheus.vector("timestamp", now, Map.of("backend-i-1", String.valueOf(now), "backend-i-2", String.valueOf(now), "backend-i-3", String.valueOf(now)));
+            MonitorConfiguration monitor = new MonitorConfiguration();
+            monitor.setLoadPrometheusUrl(prometheus.baseUrl());
+            monitor.setLoadQueuedQueriesQuery("queued");
+            monitor.setLoadRunningQueriesQuery("running");
+            monitor.setLoadReservedMemoryQuery("reserved");
+            monitor.setLoadMaxMemoryQuery("max");
+            monitor.setLoadRawMemoryPressureQuery("raw");
+            monitor.setLoadRawMemoryPressureTimestampQuery("timestamp");
+            PrometheusClusterLoadSource source = new PrometheusClusterLoadSource(client, monitor, true, true);
+            List<ClusterStats> health = List.of("i-1", "i-2", "i-3").stream()
+                    .map(name -> healthOnly("backend-" + name).toBuilder().proxyTo("http://" + name + ".example.test").build())
+                    .toList();
+            // The quota-blocked home reports 95% CPU in its legacy memory signal and 20% real memory.
+            publishStats(source.enrich(health));
+            publishStats(source.enrich(health));
+        }
+
+        for (String user : List.of("root", "analyst", "svc_" + "a".repeat(24))) {
+            assertThat(resolveAs(user, "acme." + DOMAIN, Map.of()).routingDestination().clusterHost())
+                    .isEqualTo("http://i-3.example.test");
+        }
+        assertThat(resolveAs("acme.user", "trino." + DOMAIN, Map.of()).routingDestination().clusterHost())
+                .isEqualTo("http://i-3.example.test");
+        expectTenantAuthChallenge(() -> resolveAs("acme.unknown", "trino." + DOMAIN, Map.of()));
+    }
+
+    @Test
+    void distinctScrapesSpillWithATrailingSlashAndARetryToHomeIsAHomeHit()
+            throws Exception
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        for (String name : List.of("i-1", "i-2", "i-3")) {
+            member(name, true);
+        }
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        probeSucceeds();
+        try (FakePrometheus prometheus = new FakePrometheus();
+                JettyHttpClient client = new JettyHttpClient(new HttpClientConfig())) {
+            MonitorConfiguration monitor = new MonitorConfiguration();
+            monitor.setLoadPrometheusUrl(prometheus.baseUrl());
+            monitor.setLoadRawMemoryPressureQuery("raw");
+            monitor.setLoadRawMemoryPressureTimestampQuery("timestamp");
+            var source = new PrometheusClusterLoadSource(client, monitor, false, true);
+            var stats = List.of("i-1", "i-2", "i-3").stream()
+                    .map(name -> healthOnly("backend-" + name).toBuilder().proxyTo("http://" + name + ".example.test/").build())
+                    .toList();
+            long epoch = System.currentTimeMillis() / 1000 - 3;
+            Map<String, String> pressure = Map.of("backend-i-1", "0.20", "backend-i-2", "0.20", "backend-i-3", "0.95");
+            for (long evaluation : List.of(epoch, epoch, epoch + 1)) {
+                prometheus.vector("raw", (double) evaluation, pressure);
+                prometheus.vector("timestamp", (double) evaluation, scrapeTimes(epoch));
+                publishStats(source.enrich(stats));
+            }
+            assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
+
+            prometheus.vector("raw", (double) (epoch + 2), pressure);
+            prometheus.vector("timestamp", (double) (epoch + 2), scrapeTimes(epoch + 2));
+            publishStats(source.enrich(stats));
+            assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        }
+
+        AtomicBoolean drained = new AtomicBoolean();
+        when(backendManager.getAllBackends()).thenAnswer(_ -> {
+            if (drained.compareAndSet(false, true)) {
+                drain("i-1");
+            }
+            return List.of(backend("i-1"), backend("i-2"), backend("i-3"));
+        });
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
+        assertThat(lifecycleStats.getAffinityHomeHits().getTotalCount()).isEqualTo(2);
+        assertThat(lifecycleStats.getAffinityMemoryPressureSpillovers().getTotalCount()).isEqualTo(1);
+        assertThat(lifecycleStats.getAffinityUnavailablePrimarySpillovers().getTotalCount()).isZero();
+    }
+
+    private static Map<String, String> scrapeTimes(long epochSeconds)
+    {
+        String timestamp = String.valueOf(epochSeconds);
+        return Map.of("backend-i-1", timestamp, "backend-i-2", timestamp, "backend-i-3", timestamp);
+    }
+
+    @Test
+    void affinitySkipsUnavailableMembersAndRetriesAPreDispatchDrain()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        for (String instance : List.of("i-1", "i-2", "i-3")) {
+            member(instance, true);
+        }
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        probeSucceeds();
+
+        when(routingManager.getBackEndHealth("backend-i-3")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        when(routingManager.getBackEndHealth("backend-i-3")).thenReturn(Optional.of(TrinoStatus.HEALTHY));
+        when(routingManager.getClusterStats("backend-i-3")).thenReturn(Optional.of(healthOnly("backend-i-3").toBuilder()
+                .externalLoad(Optional.of(new ExternalLoad(
+                        OptionalInt.empty(),
+                        OptionalInt.empty(),
+                        OptionalLong.empty(),
+                        OptionalLong.empty(),
+                        OptionalInt.of(0))))
+                .build()));
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        when(routingManager.getClusterStats("backend-i-3")).thenReturn(Optional.empty());
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
+
+        AtomicBoolean drained = new AtomicBoolean();
+        when(backendManager.getAllBackends()).thenAnswer(_ -> {
+            if (drained.compareAndSet(false, true)) {
+                drain("i-3");
+            }
+            return List.of(backend("i-1"), backend("i-2"), backend("i-3"));
+        });
+        List<String> bindingReads = new ArrayList<>();
+        database.setSqlLogger(new SqlLogger()
+        {
+            @Override
+            public void logAfterExecution(StatementContext context)
+            {
+                if (context.getRenderedSql().contains("pool_tenant_principal")) {
+                    bindingReads.add(context.getRenderedSql());
+                }
+            }
+        });
+        try {
+            assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            assertThat(bindingReads).satisfiesExactly(
+                    sql -> assertThat(sql).contains("transaction_backend", "pool_tenant_principal"),
+                    sql -> assertThat(sql).contains("pool_tenant_admission", "pool_tenant_principal"));
+        }
+        finally {
+            database.setSqlLogger(NOP_SQL_LOGGER);
+        }
+        // The drained home is excluded at the next snapshot, and the second choice is unhealthy.
+        when(routingManager.getBackEndHealth("backend-i-1")).thenReturn(Optional.of(TrinoStatus.UNHEALTHY));
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
+    }
+
+    @Test
+    void affinityUsesTheSameCanonicalTenantOnTheCanaryLane()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        pools.configurePool(
+                POOL,
+                guard("op-affinity-canary", "configure"),
+                new PoolStore.PoolSpec("POOLED", 1, 3, 1, 1, "r-1", true, 2, "r-2"),
+                true);
+        member("i-3", true);
+        lead("lead-1", true, "r-2");
+        lead("lead-2", true, "r-2");
+        publishPrincipals("org-42", "acme", "acme.root", "acme.analyst");
+        admitTenant("org-42");
+        probeSucceeds();
+
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-3.example.test");
+        for (String user : List.of("root", "analyst", "svc_" + "a".repeat(24))) {
+            assertThat(resolveAs(user, CANARY_HOST, Map.of()).routingDestination().clusterHost()).isEqualTo("http://lead-1.example.test");
+        }
+    }
+
+    @Test
+    void unboundBasicLoginsUseLegacyOrderingWhenTenantAdmissionIsOff()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
+        configureTenantIdentity();
+        restartService();
+        member("i-1", true);
+        member("i-2", true);
+        probeSucceeds();
+        stats("i-1", 30, 30, 0, 100);
+        stats("i-2", 0, 0, 0, 100);
+        assertThat(resolveAs("acme.unknown", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
+        assertThat(resolveAs("__trino_ops", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
+        assertThatThrownBy(() -> service.resolve(request(Map.of("Authorization", List.of("Bearer unbound")))))
+                .isInstanceOfSatisfying(WebApplicationException.class, error -> assertThat(error.getResponse().getStatus()).isEqualTo(401));
+        assertThat(admissionCount()).isEqualTo(2);
+
+        enableTenantGate();
+        expectTenantAuthChallenge(() -> resolveAs("acme.unknown", DOMAIN, Map.of()));
+        assertThat(admissionCount()).isEqualTo(2);
+        assertThat(lifecycleStats.getAffinityTenantRejections().getTotalCount()).isEqualTo(1);
+    }
+
+    @Test
+    void emptyAffinityLaneReturnsTheSameStatusForMappedAndUnmappedCredentials()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        for (String principal : List.of("analyst", "unknown")) {
+            expectStatus(503, "ROUTING_STATE_NOT_ACTIVE", () -> resolveAs(principal, "acme." + DOMAIN, Map.of()));
+        }
+    }
+
+    @Test
+    void aPoolWithAffinityAndNoTenantAdmissionRoutesUnboundLogins()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        configureTenantIdentity();
+        restartService();
+        member("i-1", true);
+        probeSucceeds();
+        assertThat(resolveAs("unbound", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        assertThat(admissionCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aBindingChangedDuringSelectionMustObtainANewAffinityDecision()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        admitTenant("org-43");
+        probeSucceeds();
+
+        AtomicBoolean changed = new AtomicBoolean();
+        when(backendManager.getAllBackends()).thenAnswer(_ -> {
+            if (changed.compareAndSet(false, true)) {
+                pools.publishTenantPrincipals(POOL, "org-42", guard("op-remove-user", "principals"), "rev-2", List.of("acme"));
+                publishPrincipals("org-43", "other", "acme.analyst");
+            }
+            return List.of(backend("i-1"));
+        });
+
+        assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+        assertThat(admissionCount()).isEqualTo(1);
+        assertThat(lifecycleStats.getAffinityBindingChanges().getTotalCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aSecondBindingChangeReturnsRetryable503WithoutAdmitting()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        publishPrincipals("org-43", "other");
+        admitTenant("org-42");
+        admitTenant("org-43");
+        probeSucceeds();
+
+        AtomicInteger selections = new AtomicInteger();
+        when(backendManager.getAllBackends()).thenAnswer(_ -> {
+            int selection = selections.incrementAndGet();
+            if (selection <= 2) {
+                String oldTenant = selection == 1 ? "org-42" : "org-43";
+                String newTenant = selection == 1 ? "org-43" : "org-42";
+                pools.publishTenantPrincipals(POOL, oldTenant, guard("op-remove-" + selection, "principals"), "rev-2", List.of("anchor-" + oldTenant));
+                pools.publishTenantPrincipals(POOL, newTenant, guard("op-bind-" + selection, "principals"), "rev-2", List.of("acme.analyst", "anchor-" + newTenant));
+            }
+            return List.of(backend("i-1"));
+        });
+
+        expectStatus(503, "ROUTING_STATE_TENANT_BINDING_CHANGED", () -> resolveAs("analyst", "acme." + DOMAIN, Map.of()));
+        assertThat(selections.get()).isEqualTo(2);
+        assertThat(lifecycleStats.getAffinityBindingChanges().getTotalCount()).isEqualTo(2);
+        assertThat(admissionCount()).isZero();
+    }
+
+    @Test
+    void affinityCountsOnlyTheSubmittedDispatch()
+    {
+        configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
+        enableTenantGate();
+        member("i-1", true);
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        probeSucceeds();
+
+        var headers = Map.of(
+                "Host", List.of("acme." + DOMAIN),
+                "Authorization", List.of("Basic " + Base64.getEncoder().encodeToString("analyst:secret".getBytes(UTF_8))));
+        var abandoned = service.resolve(request(headers));
+        service.requestRejectedBeforeDispatch(abandoned.modifiedRequest());
+        assertThat(lifecycleStats.getAffinityHomeHits().getTotalCount()).isZero();
+
+        resolveAs("analyst", "acme." + DOMAIN, Map.of());
+        assertThat(lifecycleStats.getAffinityHomeHits().getTotalCount()).isEqualTo(1);
+    }
+
+    @Test
+    void legacyRoutingReadsMembershipWithoutLookingUpAffinityAndKeepsTheTenantGate()
+    {
+        enableTenantGate();
+        member("i-1", true);
+        probeSucceeds();
+        publishPrincipals("org-42", "acme", "acme.analyst");
+        admitTenant("org-42");
+        List<String> routingReads = new ArrayList<>();
+        database.setSqlLogger(new SqlLogger()
+        {
+            @Override
+            public void logAfterExecution(StatementContext context)
+            {
+                String sql = context.getRenderedSql();
+                if (sql.contains("FROM pool p") && sql.contains("transaction_backend")) {
+                    routingReads.add(sql);
+                }
+            }
+        });
+        try {
+            assertThat(resolveAs("analyst", "acme." + DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-1.example.test");
+            expectTenantAuthChallenge(() -> resolveAs("unknown", "acme." + DOMAIN, Map.of()));
+            assertThat(routingReads).hasSize(2).allSatisfy(sql -> assertThat(sql).doesNotContain("pool_tenant_principal"));
+            assertThat(admissionCount()).isEqualTo(1);
+        }
+        finally {
+            database.setSqlLogger(NOP_SQL_LOGGER);
+        }
+    }
+
+    @Test
+    void admissionRejectsAReplacedAffinityCandidate()
+    {
+        member("i-1", true);
+        TransactionStore store = new TransactionStore(database);
+        assertThatThrownBy(() -> store.admitPooledMember(POOL, "backend-i-1", "owner", null, UUID.randomUUID()))
+                .isInstanceOfSatisfying(TransactionStore.StoreException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(TransactionStore.ErrorCode.CONFLICT));
+        assertThat(admissionCount()).isZero();
+    }
     // --------------------------------------------------------------------------------------------
 
     @Test
@@ -973,10 +1336,22 @@ class TestPooledRouting
 
     private void enableLoadAwareRouting()
     {
-        service.shutdown();
         configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
-        service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, new TransactionLifecycleStats());
+        restartService();
+    }
+
+    private void restartService()
+    {
+        service.shutdown();
+        lifecycleStats = new TransactionLifecycleStats();
+        service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, lifecycleStats);
         service.setRoutingManager(routingManager);
+    }
+
+    private void publishStats(List<ClusterStats> stats)
+    {
+        stats.forEach(sample -> when(routingManager.getClusterStats(sample.clusterId())).thenReturn(Optional.of(sample)));
+        service.observe(stats);
     }
 
     private void stats(String instanceId, int queued, int running, long reservedBytes, long maxBytes)
@@ -994,19 +1369,21 @@ class TestPooledRouting
      */
     private void enableTenantGate()
     {
-        service.shutdown();
-        configuration.getTransactionAwareness().getPool()
-                .setTenantIdentitySource(io.trino.gateway.ha.config.PoolLifecycleConfiguration.TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL);
-        configuration.getTransactionAwareness().getPool().setHostQualificationDomains(List.of(DOMAIN, CANARY_DOMAIN));
-        configuration.getTransactionAwareness().getPool().setExcludedHostLabels(List.of("internal"));
-        configuration.getTransactionAwareness().validate(configuration.getDataStore());
-        service = new TransactionAwarenessService(configuration, database, backendManager, httpClient, selector, new TransactionLifecycleStats());
-        service.setRoutingManager(routingManager);
+        configureTenantIdentity();
+        restartService();
         pools.configurePool(
                 POOL,
                 guard("op-gate", "configure"),
                 new PoolStore.PoolSpec("POOLED", 1, 3, 1, 1, "r-1", true),
                 true);
+    }
+
+    private void configureTenantIdentity()
+    {
+        var pool = configuration.getTransactionAwareness().getPool();
+        pool.setTenantIdentitySource(io.trino.gateway.ha.config.PoolLifecycleConfiguration.TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL);
+        pool.setHostQualificationDomains(List.of(DOMAIN, CANARY_DOMAIN));
+        pool.setExcludedHostLabels(List.of("internal", "trino"));
     }
 
     /**
@@ -1043,6 +1420,9 @@ class TestPooledRouting
         headers.put("Host", List.of(host));
         RoutingTargetResponse response = service.resolve(
                 request(headers));
+        var context = service.captureRequestContext(response.modifiedRequest());
+        context.beforeDispatch();
+        service.recordDispatch(context);
         service.completeRequest(response.modifiedRequest());
         return response;
     }
