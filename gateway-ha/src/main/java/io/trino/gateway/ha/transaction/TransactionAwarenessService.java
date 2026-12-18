@@ -370,7 +370,7 @@ public class TransactionAwarenessService
                 Optional<String> transaction = TransactionIdentity.transactionId(request);
                 Admission admission;
                 if (submission) {
-                    String owner = identity.owner(request, affinity != null || transaction.isPresent());
+                    String owner = identity.owner(request);
                     if (transaction.isPresent()) {
                         admission = store.admitTransaction(transaction.orElseThrow(), owner, tenantGate(request));
                     }
@@ -1095,7 +1095,6 @@ public class TransactionAwarenessService
     {
         if (!poolConfig.isEnabled() || !poolConfig.hasVerifiedTenantIdentity() ||
                 context.admission == null || context.admission.backend().poolId() == null ||
-                TransactionIdentity.isBearerOwner(context.admission.ownerHash()) ||
                 !context.method.equals("POST") || !statementPaths.contains(context.requestUri) || response.statusCode() != 401) {
             return Optional.empty();
         }

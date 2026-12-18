@@ -35,22 +35,6 @@ class TestTransactionIdentity
     private final TransactionIdentity identity = new TransactionIdentity("synthetic-identity-key-for-unit-tests-only");
 
     @Test
-    void pinsOpaqueBearerOwnershipToCredentialAndHost()
-    {
-        var request = request(Map.of("Authorization", List.of("Bearer test-token"), "Host", List.of("pool.example.test")));
-        assertThatThrownBy(() -> identity.owner(request)).isInstanceOf(WebApplicationException.class);
-        String owner = identity.owner(request, true);
-        assertThat(owner).doesNotContain("test-token");
-        identity.validateContinuation(request, owner);
-        assertThatThrownBy(() -> identity.validateContinuation(
-                request(Map.of("Authorization", List.of("Bearer other-token"), "Host", List.of("pool.example.test"))), owner))
-                .isInstanceOf(WebApplicationException.class);
-        assertThatThrownBy(() -> identity.validateContinuation(
-                request(Map.of("Authorization", List.of("Bearer test-token"), "Host", List.of("other.example.test"))), owner))
-                .isInstanceOf(WebApplicationException.class);
-    }
-
-    @Test
     void testStableCanonicalCredentialAndUserBinding()
     {
         String owner = identity.owner(request(Map.of("Authorization", List.of(basic("alice", "password")))));

@@ -389,34 +389,6 @@ class PoolLifecycleContract(unittest.TestCase):
             self.refused(self.configure(api, epoch, "configure-stale"), "POOL_STALE_EPOCH")
             self.assertEqual(self.successful(api("", replica=1))["controllerEpoch"], epoch + 1)
 
-    def test_unbound_bearer_routing_keeps_transaction_ownership_across_replicas(self):
-        pool = {**POOL_CONFIG, "tenantIdentitySource": "TRINO_BASIC_PRINCIPAL"}
-        routing = {"orgAffinityPooledRoutingEnabled": True}
-        with local_gateways(pool=pool, routing=routing, backend_names=MEMBERS[:2]) as (gateways, backends, token):
-            api = self.pool_api(gateways, token)
-            epoch = 3
-            self.successful(self.configure(api, epoch, "ungated"))
-            for backend in backends:
-                self.bootstrap(api, backend, epoch, "boot-" + backend.state.identity)
-
-            auth = [("Authorization", "Bearer disposable-token")]
-            started = request(gateways[0] + "/v1/statement", "POST", "START TRANSACTION", auth)
-            self.assertEqual(started.status, 200, started.body)
-            transaction, = started.values("X-Trino-Started-Transaction-Id")
-            self.assertTrue(all(page.status == 200 for page in finish(started, gateways[0])))
-            transaction_header = [("X-Trino-Transaction-Id", transaction)]
-            denied = request(gateways[1] + "/v1/statement", "POST", "SELECT 1",
-                             [("Authorization", "Bearer different-token")] + transaction_header)
-            self.assertEqual(denied.status, 403, denied.body)
-            committed = request(gateways[1] + "/v1/statement", "POST", "COMMIT", auth + transaction_header)
-            self.assertEqual(committed.status, 200, committed.body)
-            self.assertEqual(committed.json()["id"].rsplit("_", 1)[1], started.json()["id"].rsplit("_", 1)[1])
-            self.assertTrue(any(page.values("X-Trino-Clear-Transaction-Id") for page in finish(committed, gateways[1])))
-
-            self.successful(self.configure(api, epoch, "gated", tenantAdmissionEnabled=True))
-            gated = request(gateways[0] + "/v1/statement", "POST", "SELECT 1", auth)
-            self.assertEqual(gated.status, 401, gated.body)
-
     def test_tenant_affinity_agrees_across_replicas_and_keeps_durable_pins(self):
         tenant = "tenant-42"
         pool = {**POOL_CONFIG, "tenantIdentitySource": "TRINO_BASIC_PRINCIPAL",

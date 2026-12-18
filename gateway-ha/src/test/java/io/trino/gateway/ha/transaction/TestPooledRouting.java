@@ -826,7 +826,7 @@ class TestPooledRouting
     }
 
     @Test
-    void unboundBasicAndBearerLoginsUseLegacyOrderingWhenTenantAdmissionIsOff()
+    void unboundBasicLoginsUseLegacyOrderingWhenTenantAdmissionIsOff()
     {
         configuration.getRouting().setOrgAffinityPooledRoutingEnabled(true);
         configuration.getRouting().setLoadAwarePooledRoutingEnabled(true);
@@ -839,17 +839,14 @@ class TestPooledRouting
         stats("i-2", 0, 0, 0, 100);
         assertThat(resolveAs("acme.unknown", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
         assertThat(resolveAs("__trino_ops", DOMAIN, Map.of()).routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
-        Map<String, List<String>> bearer = Map.of("Authorization", List.of("Bearer unbound"));
-        RoutingTargetResponse response = service.resolve(request(bearer));
-        assertThat(response.routingDestination().clusterHost()).isEqualTo("http://i-2.example.test");
-        service.completeRequest(response.modifiedRequest());
-        assertThat(admissionCount()).isEqualTo(3);
+        assertThatThrownBy(() -> service.resolve(request(Map.of("Authorization", List.of("Bearer unbound")))))
+                .isInstanceOfSatisfying(WebApplicationException.class, error -> assertThat(error.getResponse().getStatus()).isEqualTo(401));
+        assertThat(admissionCount()).isEqualTo(2);
 
         enableTenantGate();
-        expectTenantAuthChallenge(() -> service.resolve(request(bearer)));
         expectTenantAuthChallenge(() -> resolveAs("acme.unknown", DOMAIN, Map.of()));
-        assertThat(admissionCount()).isEqualTo(3);
-        assertThat(lifecycleStats.getAffinityTenantRejections().getTotalCount()).isEqualTo(2);
+        assertThat(admissionCount()).isEqualTo(2);
+        assertThat(lifecycleStats.getAffinityTenantRejections().getTotalCount()).isEqualTo(1);
     }
 
     @Test

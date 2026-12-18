@@ -316,10 +316,7 @@ Service credentials follow their published routing anchor. The coordinator
 still authenticates the forwarded credential. An empty lane returns 503.
 When a lane is serving, pools with tenant admission enabled require a mapped,
 admitted Basic principal. Pools with tenant admission disabled use existing
-load or health ordering for unbound credentials, including opaque Bearer tokens
-when affinity is enabled. The coordinator authenticates those tokens. The
-ledger binds ownership to the same credential and host and requires credentials
-for new statements.
+load or health ordering for unbound Basic principals.
 
 Gateway ranks healthy, active members with rendezvous hashing over the tenant
 and member instance IDs. Members with unhealthy cached status or explicit
@@ -332,8 +329,10 @@ statements in an open transaction keep their durable coordinator binding.
 The first eligible member is the home. Gateway places the second member first
 only when the home is overloaded and the second member has recovered and
 reports memory below the exit threshold. All other memory conditions keep the
-home first. This one-hop rule keeps CPU throttling and queueing from spreading
-a tenant across coordinators and multiplying its per-coordinator CPU budget.
+home first. Raw memory pressure can move a tenant only one hop, bounding its
+memory-driven placement to two members. CPU and queue depth play no part in
+that choice, so CPU throttling or queueing cannot spread a tenant across
+coordinators and multiply its per-coordinator CPU budget.
 Availability rejections before dispatch can move down the ranked list within
 `maxPreDispatchCandidates` for each selection.
 
@@ -343,8 +342,10 @@ the enter threshold and exits after consecutive fresh samples strictly below
 the exit threshold. Missing samples break the streak and preserve a latched
 overload while the last usable sample and the monitor snapshot remain fresh.
 A monitoring gap beyond twice `monitor.taskDelay` clears the previous overload
-state. Gateway replicas can converge at different refresh times. Choose the
-monitor and scrape intervals for the desired response time.
+state. With fresh scrapes and the defaults, overload entry takes about two
+monitor intervals (about two minutes). Gateway replicas can converge at
+different refresh times. Choose the monitor and scrape intervals for the
+desired response time.
 
 When enabling tenant affinity with a Prometheus load source, configure both
 `monitor.loadRawMemoryPressureQuery` and `monitor.loadRawMemoryPressureTimestampQuery`.
@@ -570,11 +571,9 @@ reauthentication, not an arbitrary cookie-selected coordinator.
 
 Tenant admission derives a Basic principal, qualifies it as the coordinator
 would, and performs a deny-only lookup in controller-published tenant bindings.
-The coordinator verifies the credential and authorization. With tenant affinity
-enabled and tenant admission disabled, the Gateway can bind work to an opaque
-Bearer credential and route it through the existing unbound ordering. Pinned
-work uses the same token and host when owner credentials are required. Browser
-sessions and OAuth handshake pins remain separate from statement ownership.
+The coordinator verifies the credential and authorization. Pooled SQL uses
+Basic credentials for statement ownership. Browser sessions and OAuth
+handshake pins remain separate from statement ownership.
 
 ### Forwarding URLs and trust
 

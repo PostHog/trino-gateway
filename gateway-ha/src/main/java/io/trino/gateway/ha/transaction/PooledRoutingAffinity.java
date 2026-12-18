@@ -59,6 +59,7 @@ final class PooledRoutingAffinity
         exit = configuration.getAffinityMemoryPressureExit();
         consecutiveSamples = configuration.getAffinityMemoryOverloadConsecutiveSamples();
         this.maxSampleAgeNanos = maxSampleAgeNanos;
+        // Allow 90 seconds for the scrape interval and ingestion lag.
         maxScrapeAgeMillis = Math.max(120_000, NANOSECONDS.toMillis(maxSampleAgeNanos) + 90_000);
     }
 

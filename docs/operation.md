@@ -370,6 +370,11 @@ older open transactions, but does not block writes. If a build is interrupted, t
 next startup repairs the failed migration record and the script rebuilds all four
 indexes, replacing an invalid one. The indexes add a small write cost to queries and transaction statements.
 
+Migration V19 builds the partial index for open transaction bindings concurrently.
+It can wait for open transactions without blocking ledger writes. Apply it ahead
+of the new Gateway binary using the release artifact's `MigrateFromEnvironment`
+entry point, which runs and records pending Flyway migrations in order.
+
 ## Trino Gateway health endpoints
 
 Trino Gateway provides two API endpoints to indicate the current status of the server:
