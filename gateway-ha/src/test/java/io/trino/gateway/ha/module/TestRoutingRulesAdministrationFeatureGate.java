@@ -50,12 +50,13 @@ class TestRoutingRulesAdministrationFeatureGate
     {
         HaGatewayConfiguration configuration = new HaGatewayConfiguration();
         configuration.getTransactionAwareness().setEnabled(false);
+        configuration.getRoutingRules().setRulesEngineEnabled(true);
         RoutingRulesManager rules = mock(RoutingRulesManager.class);
         RoutingRule rule = mock(RoutingRule.class);
         GatewayWebAppResource resource = resource(configuration, rules);
         assertThat(resource.getRoutingRules().getStatus()).isEqualTo(200);
         assertThat(resource.updateRoutingRules(rule).getStatus()).isEqualTo(200);
-        verify(rules).getRoutingRules();
+        verify(rules).getRoutingRulesWithStatus();
         verify(rules).updateRoutingRule(rule);
     }
 

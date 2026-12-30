@@ -54,12 +54,10 @@ public class TransactionAwarenessConfiguration
         this.pool = pool == null ? new PoolLifecycleConfiguration() : pool;
     }
 
-    /**
-     * Concurrency cap for new statement submissions ({@code POST} to configured statement paths).
-     * Submissions and continuations use separate permit pools and separate completion executors so
-     * submission bursts shed with HTTP 503 without starving in-flight query status polls or
-     * cancellations.
-     */
+    /// Concurrency cap for new statement submissions ({@code POST} to configured statement paths).
+    /// Submissions and continuations use separate permit pools and separate completion executors so
+    /// submission bursts shed with HTTP 503 without starving in-flight query status polls or
+    /// cancellations.
     public int getMaxInFlightRequests()
     {
         return maxInFlightRequests;
@@ -70,17 +68,15 @@ public class TransactionAwarenessConfiguration
         this.maxInFlightRequests = maxInFlightRequests;
     }
 
-    /**
-     * Optional explicit concurrency cap for query continuation requests ({@code GET}/{@code HEAD}/
-     * {@code DELETE}). When {@code null}, defaults to {@code maxInFlightRequests * 4} (capped at
-     * {@link #MAX_IN_FLIGHT_CONTINUATIONS}).
-     * <p>
-     * Because each submission and continuation performs short PostgreSQL ledger admission and
-     * completion transactions, size {@link DataStoreConfiguration#getMaximumPoolSize()} alongside
-     * {@code maxInFlightRequests}, {@code maxInFlightContinuations}, and {@code completionThreads}
-     * (remembering that {@code GatewayDataSource} reserves 1 connection for completions and
-     * {@code maximumPoolSize - 1} for admissions).
-     */
+    /// Optional explicit concurrency cap for query continuation requests ({@code GET}/{@code HEAD}/
+    /// {@code DELETE}). When {@code null}, defaults to {@code maxInFlightRequests * 4} (capped at
+    /// {@link #MAX_IN_FLIGHT_CONTINUATIONS}).
+    /// <p>
+    /// Because each submission and continuation performs short PostgreSQL ledger admission and
+    /// completion transactions, size {@link DataStoreConfiguration#getMaximumPoolSize()} alongside
+    /// {@code maxInFlightRequests}, {@code maxInFlightContinuations}, and {@code completionThreads}
+    /// (remembering that {@code GatewayDataSource} reserves 1 connection for completions and
+    /// {@code maximumPoolSize - 1} for admissions).
     public Integer getMaxInFlightContinuations()
     {
         return maxInFlightContinuations;
@@ -91,11 +87,9 @@ public class TransactionAwarenessConfiguration
         this.maxInFlightContinuations = maxInFlightContinuations;
     }
 
-    /**
-     * Effective concurrency cap for query continuation requests ({@code GET}/{@code HEAD}/{@code DELETE}).
-     * Defaults to {@code maxInFlightRequests * 4} (capped at {@link #MAX_IN_FLIGHT_CONTINUATIONS}) when
-     * unset so in-flight status polls and cancellations are not starved by bursts of new submissions.
-     */
+    /// Effective concurrency cap for query continuation requests ({@code GET}/{@code HEAD}/{@code DELETE}).
+    /// Defaults to {@code maxInFlightRequests * 4} (capped at {@link #MAX_IN_FLIGHT_CONTINUATIONS}) when
+    /// unset so in-flight status polls and cancellations are not starved by bursts of new submissions.
     public int effectiveMaxInFlightContinuations()
     {
         if (maxInFlightContinuations != null) {
@@ -104,13 +98,11 @@ public class TransactionAwarenessConfiguration
         return (int) Math.min(MAX_IN_FLIGHT_CONTINUATIONS, Math.max(1L, (long) maxInFlightRequests * DEFAULT_CONTINUATION_MULTIPLIER));
     }
 
-    /**
-     * Total worker threads allocated across the dedicated submission and continuation completion
-     * executors. When {@code >= 2}, threads are split proportionally to {@code maxInFlightRequests}
-     * and {@link #effectiveMaxInFlightContinuations()} (at least 1 thread per pool, bounded by each
-     * pool's limit). When {@code 1}, each pool still gets 1 dedicated thread so blocked submission
-     * completions cannot starve continuation completions.
-     */
+    /// Total worker threads allocated across the dedicated submission and continuation completion
+    /// executors. When {@code >= 2}, threads are split proportionally to {@code maxInFlightRequests}
+    /// and {@link #effectiveMaxInFlightContinuations()} (at least 1 thread per pool, bounded by each
+    /// pool's limit). When {@code 1}, each pool still gets 1 dedicated thread so blocked submission
+    /// completions cannot starve continuation completions.
     public int getCompletionThreads()
     {
         return completionThreads;
@@ -193,10 +185,8 @@ public class TransactionAwarenessConfiguration
         this.adminToken = adminToken;
     }
 
-    /**
-     * Days settled ledger history is kept after its terminal retry window or rejection. Zero
-     * disables ledger retention; obligations are never deleted, whatever this value is.
-     */
+    /// Days settled ledger history is kept after its terminal retry window or rejection. Zero
+    /// disables ledger retention; obligations are never deleted, whatever this value is.
     public int getLedgerRetentionDays()
     {
         return ledgerRetentionDays;
@@ -237,11 +227,9 @@ public class TransactionAwarenessConfiguration
         this.terminalRetentionSeconds = terminalRetentionSeconds;
     }
 
-    /**
-     * Validates against the default routing configuration. Callers that own a routing configuration
-     * must use {@link #validate(DataStoreConfiguration, RoutingConfiguration)} instead, because the
-     * pooled tenant restriction depends on forwarded-header handling.
-     */
+    /// Validates against the default routing configuration. Callers that own a routing configuration
+    /// must use {@link #validate(DataStoreConfiguration, RoutingConfiguration)} instead, because the
+    /// pooled tenant restriction depends on forwarded-header handling.
     public void validate(DataStoreConfiguration dataStore)
     {
         validate(dataStore, new RoutingConfiguration());

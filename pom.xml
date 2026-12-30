@@ -6,12 +6,12 @@
     <parent>
         <groupId>io.airlift</groupId>
         <artifactId>airbase</artifactId>
-        <version>416</version>
+        <version>436</version>
     </parent>
 
     <groupId>io.trino.gateway</groupId>
     <artifactId>trino-gateway-parent</artifactId>
-    <version>22-SNAPSHOT</version>
+    <version>24-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>trino-gateway-parent</name>
@@ -29,6 +29,7 @@
 
     <modules>
         <module>gateway-ha</module>
+        <module>webapp</module>
     </modules>
     <scm>
         <connection>scm:git:git://github.com/trinodb/trino-gateway.git</connection>
@@ -41,6 +42,8 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <project.build.targetJdk>25</project.build.targetJdk>
         <air.java.version>25.0.1</air.java.version>
+        <!-- Corretto JDK release used in the Docker image -->
+        <corretto.release>25.0.5.1.2</corretto.release>
         <air.check.skip-spotbugs>true</air.check.skip-spotbugs>
         <air.check.skip-pmd>true</air.check.skip-pmd>
         <air.modernizer.java-version>25</air.modernizer.java-version>
@@ -52,7 +55,7 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>bom</artifactId>
-                <version>451</version>
+                <version>467</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -60,7 +63,7 @@
             <dependency>
                 <groupId>org.jdbi</groupId>
                 <artifactId>jdbi3-bom</artifactId>
-                <version>3.55.0</version>
+                <version>3.56.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -76,25 +79,37 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>units</artifactId>
-                <version>1.13</version>
+                <version>1.17</version>
+            </dependency>
+
+            <dependency>
+                <groupId>io.trino.gateway</groupId>
+                <artifactId>webapp</artifactId>
+                <version>${project.version}</version>
             </dependency>
 
             <dependency>
                 <groupId>org.apache.commons</groupId>
                 <artifactId>commons-lang3</artifactId>
-                <version>3.21.0</version>
+                <version>3.22.0</version>
             </dependency>
 
             <dependency>
                 <groupId>org.apache.mina</groupId>
                 <artifactId>mina-core</artifactId>
-                <version>2.2.9</version>
+                <version>2.2.10</version>
             </dependency>
 
             <dependency>
                 <groupId>org.glassfish.jersey.core</groupId>
                 <artifactId>jersey-server</artifactId>
-                <version>4.0.2</version>
+                <version>4.0.3</version>
+            </dependency>
+
+            <dependency>
+                <groupId>org.jetbrains</groupId>
+                <artifactId>annotations</artifactId>
+                <version>26.1.0</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -135,6 +150,7 @@
                             -Xep:StatementSwitchToExpressionSwitch:ERROR \
                             -Xep:StringCaseLocaleUsage:ERROR \
                             -Xep:StringConcatToTextBlock:ERROR \
+                            -Xep:TraditionalJavadocToMarkdown:ERROR \
                             -Xep:TraditionalSwitchExpression:ERROR \
                             -Xep:TypeParameterUnusedInFormals:ERROR \
                             -Xep:UnnecessaryBreakInSwitch:ERROR \

@@ -20,9 +20,9 @@ import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.RulesExternalConfiguration;
 import io.trino.gateway.ha.config.RulesType;
 import io.trino.gateway.ha.router.ExternalRoutingGroupSelector;
-import io.trino.gateway.ha.router.FileBasedRoutingGroupSelector;
 import io.trino.gateway.ha.router.HostnameRoutingGroupSelector;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.RulesEngineRoutingGroupSelector;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import org.junit.jupiter.api.Test;
@@ -113,7 +113,7 @@ class TestRoutingSelectorFeatureGate
         configuration.getRoutingRules().setRulesConfigPath(rules.toString());
         configuration.getRequestAnalyzerConfig().setAnalyzeRequest(false);
         RoutingGroupSelector selector = provider(configuration);
-        assertThat(selector).isInstanceOf(FileBasedRoutingGroupSelector.class);
+        assertThat(selector).isInstanceOf(RulesEngineRoutingGroupSelector.class);
         assertThat(selector.findRoutingDestination(request("unknown.example.test")).routingGroup()).isEqualTo("file-group");
     }
 

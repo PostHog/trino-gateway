@@ -150,7 +150,7 @@ class TestTransactionPooledCompletion
                 TransactionAwarenessService service = new TransactionAwarenessService(configuration, pooled, mock(GatewayBackendManager.class), monitor, selector, new io.trino.gateway.ha.transaction.TransactionLifecycleStats());
                 HttpClient proxy = mock(HttpClient.class);
                 SettableFuture<ProxyResponse> raw = SettableFuture.create();
-                doReturn(new TestingResponseFuture(raw)).when(proxy).executeAsync(any(), any());
+                doReturn(new TestingResponseFuture(raw)).when(proxy).executeAsync(any(), any(io.airlift.http.client.ResponseHandler.class));
                 ProxyRequestHandler handler = new ProxyRequestHandler(proxy, mock(io.trino.gateway.ha.router.RoutingManager.class), mock(QueryHistoryManager.class), mock(OAuth2RoutingStore.class), configuration);
                 handler.setTransactionAwareness(service);
                 try {

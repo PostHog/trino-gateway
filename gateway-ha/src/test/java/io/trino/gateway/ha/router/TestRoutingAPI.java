@@ -13,11 +13,10 @@
  */
 package io.trino.gateway.ha.router;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.airlift.json.JsonCodec;
 import io.trino.gateway.ha.HaGatewayLauncher;
 import io.trino.gateway.ha.HaGatewayTestUtils;
+import io.trino.gateway.ha.config.QueryLinkType;
 import io.trino.gateway.ha.config.UIConfiguration;
 import io.trino.gateway.ha.domain.RoutingRule;
 import okhttp3.MediaType;
@@ -30,9 +29,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.trino.TrinoContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -86,15 +88,33 @@ final class TestRoutingAPI
         JsonNode rootNode = OBJECT_MAPPER.readTree(responseBody);
         JsonNode dataNode = rootNode.path("data");
 
-        JsonCodec<RoutingRule[]> responseCodec = JsonCodec.jsonCodec(RoutingRule[].class);
-        RoutingRule[] routingRules = responseCodec.fromJson(dataNode.toString());
-
         assertThat(response.code()).isEqualTo(200);
-        assertThat(routingRules[0].name()).isEqualTo("airflow");
-        assertThat(routingRules[0].description()).isEqualTo("if query from airflow, route to etl group");
-        assertThat(routingRules[0].priority()).isEqualTo(0);
-        assertThat(routingRules[0].condition()).isEqualTo("request.getHeader(\"X-Trino-Source\") == \"airflow\"");
-        assertThat(routingRules[0].actions()).first().isEqualTo("result.put(\"routingGroup\", \"etl\")");
+        // The UI reads the rule's fields at the top level, next to the status
+        JsonNode firstRule = dataNode.get(0);
+        assertThat(firstRule.get("name").asText()).isEqualTo("airflow");
+        assertThat(firstRule.get("description").asText()).isEqualTo("if query from airflow, route to etl group");
+        assertThat(firstRule.get("priority").asInt()).isEqualTo(0);
+        assertThat(firstRule.get("condition").asText()).isEqualTo("request.getHeader(\"X-Trino-Source\") == \"airflow\"");
+        assertThat(firstRule.get("actions").get(0).asText()).isEqualTo("result.put(\"routingGroup\", \"etl\")");
+        assertThat(firstRule.has("rule")).isFalse();
+        assertThat(dataNode).allSatisfy(rule -> {
+            assertThat(rule.get("active").asBoolean()).isTrue();
+            assertThat(rule.hasNonNull("error")).isFalse();
+        });
+    }
+
+    @Test
+    void testGetRoutingRulesLoadErrorAPI()
+            throws Exception
+    {
+        Request request = new Request.Builder()
+                .url("http://localhost:" + routerPort + "/webapp/getRoutingRulesLoadError")
+                .get()
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(200);
+            assertThat(OBJECT_MAPPER.readTree(response.body().string()).hasNonNull("data")).isFalse();
+        }
     }
 
     @Test
@@ -109,9 +129,9 @@ final class TestRoutingAPI
                         .addHeader("Content-Type", "application/json")
                         .post(requestBody)
                         .build();
-        Response response = httpClient.newCall(request).execute();
-
-        assertThat(response.code()).isEqualTo(200);
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(200);
+        }
 
         // Fetch the routing rules to see if the update was successful
         Request request2 =
@@ -128,7 +148,7 @@ final class TestRoutingAPI
         JsonCodec<RoutingRule[]> responseCodec = JsonCodec.jsonCodec(RoutingRule[].class);
         RoutingRule[] routingRules = responseCodec.fromJson(dataNode.toString());
 
-        assertThat(response.code()).isEqualTo(200);
+        assertThat(response2.code()).isEqualTo(200);
         assertThat(routingRules[0].name()).isEqualTo("airflow");
         assertThat(routingRules[0].description()).isEqualTo("if query from airflow, route to adhoc group");
         assertThat(routingRules[0].priority()).isEqualTo(0);
@@ -143,7 +163,75 @@ final class TestRoutingAPI
                 .addHeader("Content-Type", "application/json")
                 .post(requestBody3)
                 .build();
-        httpClient.newCall(request3).execute();
+        httpClient.newCall(request3).execute().close();
+    }
+
+    @Test
+    void testCreateAndDeleteRoutingRuleAPI()
+            throws Exception
+    {
+        RoutingRule newRule = new RoutingRule("api-created", "created through the API", 5, List.of("result.put(\"routingGroup\", \"etl\")"), "request.getHeader(\"X-Trino-Source\") == \"api\"");
+
+        try {
+            JsonNode created = postJson("/webapp/createRoutingRule", newRule, 200);
+            assertThat(created.path("code").asInt()).isEqualTo(200);
+            assertThat(created.path("data").findValuesAsString("name")).contains("api-created");
+
+            JsonNode duplicate = postJson("/webapp/createRoutingRule", newRule, 400);
+            assertThat(duplicate.path("code").asInt()).isNotEqualTo(200);
+            assertThat(duplicate.path("msg").asText()).contains("already exists");
+
+            RoutingRule invalidRule = new RoutingRule("api-invalid", "", 5, List.of("result.put(\"routingGroup\", \"etl\")"), "request.getHeader(");
+            JsonNode invalid = postJson("/webapp/createRoutingRule", invalidRule, 400);
+            assertThat(invalid.path("code").asInt()).isNotEqualTo(200);
+            assertThat(invalid.path("msg").asText()).contains("Invalid MVEL");
+
+            JsonNode invalidUpdate = postJson("/webapp/updateRoutingRules", new RoutingRule("api-created", "", 5, List.of("result.put(\"routingGroup\", \"etl\")"), "request.getHeader("), 400);
+            assertThat(invalidUpdate.path("msg").asText()).contains("Invalid MVEL");
+
+            JsonNode deleted = postJson("/webapp/deleteRoutingRule", Map.of("name", "api-created"), 200);
+            assertThat(deleted.path("code").asInt()).isEqualTo(200);
+            assertThat(deleted.path("data").findValuesAsString("name")).doesNotContain("api-created");
+
+            JsonNode deletedAgain = postJson("/webapp/deleteRoutingRule", Map.of("name", "api-created"), 400);
+            assertThat(deletedAgain.path("code").asInt()).isNotEqualTo(200);
+            assertThat(deletedAgain.path("msg").asText()).contains("not found");
+
+            JsonNode deleteWithoutName = postJson("/webapp/deleteRoutingRule", Map.of(), 400);
+            assertThat(deleteWithoutName.path("code").asInt()).isNotEqualTo(200);
+            assertThat(deleteWithoutName.path("msg").asText()).isEqualTo("Routing rule name is required");
+
+            JsonNode deleteWithNullBody = postJson("/webapp/deleteRoutingRule", null, 400);
+            assertThat(deleteWithNullBody.path("code").asInt()).isNotEqualTo(200);
+            assertThat(deleteWithNullBody.path("msg").asText()).isEqualTo("Routing rule name is required");
+
+            JsonNode createWithNullBody = postJson("/webapp/createRoutingRule", null, 400);
+            assertThat(createWithNullBody.path("msg").asText()).isEqualTo("Routing rule is required");
+        }
+        finally {
+            // The API test config writes to a checked-in rules file, so never leave the rule behind
+            post("/webapp/deleteRoutingRule", Map.of("name", "api-created")).close();
+        }
+    }
+
+    private JsonNode postJson(String path, Object body, int expectedStatus)
+            throws Exception
+    {
+        try (Response response = post(path, body)) {
+            assertThat(response.code()).isEqualTo(expectedStatus);
+            return OBJECT_MAPPER.readTree(response.body().string());
+        }
+    }
+
+    private Response post(String path, Object body)
+            throws Exception
+    {
+        RequestBody requestBody = RequestBody.create(OBJECT_MAPPER.writeValueAsString(body), MediaType.parse("application/json; charset=utf-8"));
+        Request request = new Request.Builder()
+                .url("http://localhost:" + routerPort + path)
+                .post(requestBody)
+                .build();
+        return httpClient.newCall(request).execute();
     }
 
     @Test
@@ -166,5 +254,21 @@ final class TestRoutingAPI
 
         assertThat(response.code()).isEqualTo(200);
         assertThat(uiConfiguration.getDisablePages()).containsExactly("routing-rules");
+        assertThat(uiConfiguration.getQueryLinkType()).isEqualTo(QueryLinkType.QUERY_HTML);
+    }
+
+    @Test
+    void testUpdateRoutingRuleWithoutActionsRejected()
+            throws Exception
+    {
+        RequestBody requestBody = RequestBody.create("{\"name\": \"airflow\", \"condition\": \"true\"}", MediaType.parse("application/json; charset=utf-8"));
+        Request request = new Request.Builder()
+                .url("http://localhost:" + routerPort + "/webapp/updateRoutingRules")
+                .post(requestBody)
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(400);
+            assertThat(response.body().string()).contains("actions is null");
+        }
     }
 }

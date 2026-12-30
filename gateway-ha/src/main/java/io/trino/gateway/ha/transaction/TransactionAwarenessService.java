@@ -13,11 +13,6 @@
  */
 package io.trino.gateway.ha.transaction;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.StreamReadFeature;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -56,8 +51,13 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 import org.jdbi.v3.core.Jdbi;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
-import java.io.IOException;
 import java.net.URI;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -118,8 +118,10 @@ public class TransactionAwarenessService
     private static final String RESPONSE_RECEIVED_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".responseReceived";
     private static final String CAPACITY_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".capacity";
     private static final String AFFINITY_DISPATCH_ATTRIBUTE = TransactionAwarenessService.class.getName() + ".affinityDispatch";
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build())
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final ObjectMapper JSON = JsonMapper.builder()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
     private final TransactionAwarenessConfiguration config;
     private final TransactionStore store;
     private final TransactionLifecycleStats lifecycleStats;
@@ -147,10 +149,8 @@ public class TransactionAwarenessService
     private final RetentionScan rejectionRetention = new RetentionScan();
     private RoutingManager routingManager;
 
-    /**
-     * Cached cluster health is advisory only, so it is injected separately and a missing routing
-     * manager simply means no ordering hint. Authoritative admission never depends on it.
-     */
+    /// Cached cluster health is advisory only, so it is injected separately and a missing routing
+    /// manager simply means no ordering hint. Authoritative admission never depends on it.
     @Inject
     public void setRoutingManager(RoutingManager routingManager)
     {
@@ -223,11 +223,9 @@ public class TransactionAwarenessService
         return executor;
     }
 
-    /**
-     * Deletes settled ledger history in small batches, one short transaction each, pausing between
-     * batches so retention never competes with request admission for long. Every replica runs it;
-     * batches skip rows another replica holds, so concurrent runs share the backlog.
-     */
+    /// Deletes settled ledger history in small batches, one short transaction each, pausing between
+    /// batches so retention never competes with request admission for long. Every replica runs it;
+    /// batches skip rows another replica holds, so concurrent runs share the backlog.
     void purgeSettledLedger()
     {
         int days = config.getLedgerRetentionDays();
@@ -244,12 +242,10 @@ public class TransactionAwarenessService
         TransactionStore.RetentionBatch purge(int days, int limit, TransactionStore.RetentionCursor after);
     }
 
-    /**
-     * One retention phase. Its cursor survives runs and wraps to the start only at the end of the
-     * expired range, so rows that must be kept cost one pass per cycle and never starve rows behind
-     * them. A failed batch halves the next batch, down to one row, so a window that cannot finish
-     * within the statement timeout still makes progress.
-     */
+    /// One retention phase. Its cursor survives runs and wraps to the start only at the end of the
+    /// expired range, so rows that must be kept cost one pass per cycle and never starve rows behind
+    /// them. A failed batch halves the next batch, down to one row, so a window that cannot finish
+    /// within the statement timeout still makes progress.
     private final class RetentionScan
     {
         private TransactionStore.RetentionCursor cursor = TransactionStore.RetentionCursor.START;
@@ -293,11 +289,9 @@ public class TransactionAwarenessService
         return executor;
     }
 
-    /**
-     * Settles uncertain admissions whose query result a sibling admission already delivered. An
-     * uncertainty recorded before that terminal result has no later request to settle it, so this
-     * periodic sweep is the only path that releases it. Unproven uncertainty is never settled.
-     */
+    /// Settles uncertain admissions whose query result a sibling admission already delivered. An
+    /// uncertainty recorded before that terminal result has no later request to settle it, so this
+    /// periodic sweep is the only path that releases it. Unproven uncertainty is never settled.
     void settleSupersededAdmissions()
     {
         // scheduleWithFixedDelay stops future runs once a task throws.
@@ -471,18 +465,14 @@ public class TransactionAwarenessService
         return new RoutingTargetResponse(new RoutingDestination(backend.routingGroup(), backend.url(), buildUriWithNewCluster(backend.url(), request), backend.externalUrl()), request);
     }
 
-    /**
-     * Whether the request names a canary host while the pool has a canary build. Only the Host header
-     * counts: forwarded headers never do.
-     */
+    /// Whether the request names a canary host while the pool has a canary build. Only the Host header
+    /// counts: forwarded headers never do.
     private boolean isCanaryRequest(PoolStore.PoolRouting pooled, HttpServletRequest request)
     {
         return !pooled.canaryRevision().isEmpty() && TenantPrincipals.isSingleLabelUnder(request, poolConfig.getCanaryHostDomains());
     }
 
-    /**
-     * The members a request may use: the canary build for a canary request, otherwise the main pool.
-     */
+    /// The members a request may use: the canary build for a canary request, otherwise the main pool.
     private static PoolStore.PoolRouting laneOf(PoolStore.PoolRouting pooled, boolean canary)
     {
         return canary ? pooled.onRevision(pooled.canaryRevision()) : pooled.withoutLeads();
@@ -665,10 +655,8 @@ public class TransactionAwarenessService
                 : null;
     }
 
-    /**
-     * Selects new independent work from the pool's advisory snapshot. Availability rejections may
-     * retry before dispatch, bounded by the configured attempt count and original request deadline.
-     */
+    /// Selects new independent work from the pool's advisory snapshot. Availability rejections may
+    /// retry before dispatch, bounded by the configured attempt count and original request deadline.
     private Admission admitPooled(String group, String owner, TransactionRequestCapacity.Lease lease, HttpServletRequest request)
     {
         boolean reselected = false;
@@ -799,9 +787,7 @@ public class TransactionAwarenessService
         return seeded != null ? seeded : ThreadLocalRandom.current();
     }
 
-    /**
-     * Advisory: unknown statistics, explicit zero workers, or a failure to read them give the highest load.
-     */
+    /// Advisory: unknown statistics, explicit zero workers, or a failure to read them give the highest load.
     private double effectiveLoad(String backendName, Optional<ClusterStats> stats, boolean normalize, long nowNanos)
     {
         double baseLoad = BackendLoad.rawLoad(stats);
@@ -1150,9 +1136,9 @@ public class TransactionAwarenessService
             }
             JsonNode body;
             try {
-                body = JSON.readTree(response.body());
+                body = JSON.readTree(new String(response.body(), UTF_8));
             }
-            catch (IOException e) {
+            catch (JacksonException e) {
                 throw error(502, "Backend returned malformed query results");
             }
             if (requestUri.startsWith("/v1/query/") && method.equals("GET")) {
@@ -1245,11 +1231,9 @@ public class TransactionAwarenessService
         requestFailed(context.admission, context.responseReceived);
     }
 
-    /**
-     * @param responseReceived true when a backend response reached recording but could not be recorded.
-     *         It may carry effects the ledger never saw, so it is never settled as superseded. A response
-     *         that failed before recording was never forwarded, so the client saw nothing from it.
-     */
+    /// @param responseReceived true when a backend response reached recording but could not be recorded.
+    ///         It may carry effects the ledger never saw, so it is never settled as superseded. A response
+    ///         that failed before recording was never forwarded, so the client saw nothing from it.
     private void requestFailed(Admission admission, boolean responseReceived)
     {
         if (admission != null) {
@@ -1342,10 +1326,8 @@ public class TransactionAwarenessService
         }
     }
 
-    /**
-     * Observed coordinator process identity of a <em>pooled</em> member. The Gateway verifies this
-     * itself; an operator assertion is never accepted as a Gateway probe.
-     */
+    /// Observed coordinator process identity of a <em>pooled</em> member. The Gateway verifies this
+    /// itself; an operator assertion is never accepted as a Gateway probe.
     JsonNode processIdentity(String backendUrl)
     {
         return processInfo(backendUrl, new Duration(config.getProcessInfoTimeoutMillis(), MILLISECONDS), poolConfig.isForwardedProtoHttps());
@@ -1370,7 +1352,7 @@ public class TransactionAwarenessService
             }
             return info;
         }
-        catch (IOException e) {
+        catch (JacksonException e) {
             throw error(503, "Backend process identity is unavailable");
         }
     }
@@ -1428,11 +1410,9 @@ public class TransactionAwarenessService
         }
     }
 
-    /**
-     * Hides client-supplied {@code Forwarded} and {@code X-Forwarded-*} headers from the proxied
-     * request. The Gateway's own forwarding headers are added later by the proxy, so the coordinator
-     * sees exactly one, trusted, externally routed host.
-     */
+    /// Hides client-supplied {@code Forwarded} and {@code X-Forwarded-*} headers from the proxied
+    /// request. The Gateway's own forwarding headers are added later by the proxy, so the coordinator
+    /// sees exactly one, trusted, externally routed host.
     static HttpServletRequest withoutClientForwardedHeaders(HttpServletRequest request)
     {
         return new HttpServletRequestWrapper(request)
@@ -1515,7 +1495,7 @@ public class TransactionAwarenessService
     {
         return responseHeader(response, "X-Trino-Started-Transaction-Id").isEmpty() &&
                 responseHeader(response, "X-Trino-Clear-Transaction-Id").isEmpty() &&
-                !response.body().stripLeading().startsWith("{");
+                !new String(response.body(), UTF_8).stripLeading().startsWith("{");
     }
 
     private static WebApplicationException tenantNotAdmittedError()

@@ -14,7 +14,8 @@
 package io.trino.gateway.ha.security;
 
 import jakarta.ws.rs.core.NewCookie;
-import jakarta.ws.rs.core.Response;
+
+import static jakarta.ws.rs.core.NewCookie.SameSite.LAX;
 
 public final class SessionCookie
 {
@@ -32,21 +33,22 @@ public final class SessionCookie
                 .comment("")
                 .maxAge(60 * 60 * 24)
                 .secure(true)
+                .sameSite(LAX)
                 .build();
     }
 
-    public static Response logOut()
+    /// Returns a cookie that replaces the session cookie with an expired one, which makes the
+    /// browser delete it.
+    public static NewCookie logOutCookie()
     {
-        NewCookie cookie = new NewCookie.Builder(OAUTH_ID_TOKEN)
+        return new NewCookie.Builder(OAUTH_ID_TOKEN)
                 .value("logout")
                 .path("/")
                 .domain("")
                 .comment("")
                 .maxAge(0)
                 .secure(true)
-                .build();
-        return Response.ok("You are logged out successfully.")
-                .cookie(cookie)
+                .sameSite(LAX)
                 .build();
     }
 }

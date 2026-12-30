@@ -15,6 +15,11 @@ clusters themselves.
 The example commands are for a Trino Gateway server running at
 `http://localhost:8080`.
 
+Send POST requests with `Content-Type: application/json`. Requests that declare
+another content type are rejected with HTTP 415. This includes `curl -d` without
+an explicit header, which sends `application/x-www-form-urlencoded`. The header
+is optional for the activate and deactivate endpoints, which need no body.
+
 If there are duplicate `proxyTo` URLs in the configuration, the `Name` in the
 **Query History** page of the UI might not show correctly.
 
@@ -107,13 +112,16 @@ Returns a JSON array of Trino cluster:
 ## Delete a Trino cluster
 
 ```shell
-curl -X POST -d "trino3" http://localhost:8080/gateway/backend/modify/delete
+curl -X POST http://localhost:8080/gateway/backend/modify/delete \
+ -H "Content-Type: application/json" \
+ -d "trino3"
 ```
 
 ## Deactivate a Trino cluster
 
 ```shell
-curl -X POST http://localhost:8080/gateway/backend/deactivate/trino-2
+curl -X POST http://localhost:8080/gateway/backend/deactivate/trino-2 \
+ -H "Content-Type: application/json"
 ```
 
 ## List all active Trino clusters
@@ -140,7 +148,8 @@ Returns a JSON array of active Trino clusters:
 ## Activate a Trino cluster
 
 ```shell
-curl -X POST http://localhost:8080/gateway/backend/activate/trino-2
+curl -X POST http://localhost:8080/gateway/backend/activate/trino-2 \
+ -H "Content-Type: application/json"
 ```
 
 ## Update routing rules
@@ -167,3 +176,12 @@ curl -X POST http://localhost:8080/webapp/updateRoutingRules \
         "condition": "updated condition"
     }'
 ```
+
+If the change is saved, but the routing rules then fail to load, for example
+because another rule is not valid and `failOnInvalidRule` is `true`, or do not
+finish loading within 5 seconds, the response has HTTP status 200 and a warning
+in `msg`. Routing keeps using the
+previously loaded rules until the rules load successfully. To check whether the
+routing rules loaded, call `GET /webapp/getRoutingRulesLoadError`. It returns
+the reason of the last failed load in `data`, or `null` if the last load
+succeeded.

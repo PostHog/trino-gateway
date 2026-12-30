@@ -25,44 +25,44 @@ import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.BackendStateConfiguration;
 import io.trino.gateway.ha.config.MonitorConfiguration;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.trino.TrinoContainer;
 
 import java.util.Map;
 import java.util.function.Function;
 
+import static io.trino.gateway.ha.clustermonitor.ClusterStatsMetricsMonitor.LEGACY_ACTIVE_NODE_COUNT_METRIC;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.testcontainers.utility.MountableFile.forClasspathResource;
 
+@Testcontainers
 @TestInstance(PER_CLASS)
 final class TestClusterStatsMonitor
 {
-    private TrinoContainer trino;
+    // Deliberately pinned instead of using TestcontainersUtils.createTrinoContainer, because the
+    // JMX monitor does not work against current Trino releases. Trino 477 removed the
+    // DiscoveryNodeManager MBean it reads, see https://github.com/trinodb/trino-gateway/issues/773,
+    // and Trino 480 stopped serving the v1/jmx/mbean endpoint. The metrics and HTTP monitors also
+    // support current Trino, which TestClusterStatsHttpMonitor and TestClusterStatsMetricsMonitor
+    // cover with MockWebServer.
+    // TODO https://github.com/trinodb/trino-gateway/issues/773 Update Trino version
+    private static final String PINNED_TRINO_IMAGE = "trinodb/trino:476";
 
-    @BeforeAll
-    void setUp()
-    {
-        // TODO https://github.com/trinodb/trino-gateway/issues/773 Update Trino version
-        trino = new TrinoContainer("trinodb/trino:476");
-        trino.withCopyFileToContainer(forClasspathResource("trino-config-with-rmi.properties"), "/etc/trino/config.properties");
-        trino.withCopyFileToContainer(forClasspathResource("jvm-with-rmi.config"), "/etc/trino/jvm.config");
-        trino.start();
-    }
-
-    @AfterAll
-    void setup()
-    {
-        trino.close();
-    }
+    @Container
+    private static final TrinoContainer TRINO = new TrinoContainer(PINNED_TRINO_IMAGE)
+            .withCopyFileToContainer(forClasspathResource("trino-config-with-rmi.properties"), "/etc/trino/config.properties")
+            .withCopyFileToContainer(forClasspathResource("jvm-with-rmi.config"), "/etc/trino/jvm.config");
 
     @Test
     void testHttpMonitor()
     {
+        // The container runs Trino 476, so the monitor falls back from the login resource of the
+        // current Web UI to the one used before Trino 483
         testClusterStatsMonitor(ClusterStatsHttpMonitor::new);
     }
 
@@ -156,6 +156,8 @@ final class TestClusterStatsMonitor
     @Test
     void testMetricsMonitor()
     {
+        // The container runs Trino 476, which exposes the active node count under its previous name,
+        // so the default configuration with the current name relies on the monitor accepting both
         testClusterStatsMonitor(backendStateConfiguration -> new ClusterStatsMetricsMonitor(
                 new JettyHttpClient(new HttpClientConfig()),
                 backendStateConfiguration,
@@ -169,7 +171,7 @@ final class TestClusterStatsMonitor
         ClusterStatsMonitor monitor = monitorFactory.apply(backendStateConfiguration);
 
         ProxyBackendConfiguration proxyBackend = new ProxyBackendConfiguration();
-        proxyBackend.setProxyTo("http://localhost:" + trino.getMappedPort(8080));
+        proxyBackend.setProxyTo("http://localhost:" + TRINO.getMappedPort(8080));
         proxyBackend.setName("test_cluster");
 
         ClusterStats stats = monitor.monitor(proxyBackend);
@@ -181,16 +183,16 @@ final class TestClusterStatsMonitor
     void testMetricsRanges()
     {
         // Active node count should always be 1.0 for this test
-        Map<String, Float> metricMinimumsFail = ImmutableMap.of("trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount", 100f);
+        Map<String, Float> metricMinimumsFail = ImmutableMap.of(LEGACY_ACTIVE_NODE_COUNT_METRIC, 100f);
         testMetricsWithRange(metricMinimumsFail, ImmutableMap.of(), TrinoStatus.UNHEALTHY);
 
-        Map<String, Float> metricMaximumsFail = ImmutableMap.of("trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount", 0.5f);
+        Map<String, Float> metricMaximumsFail = ImmutableMap.of(LEGACY_ACTIVE_NODE_COUNT_METRIC, 0.5f);
         testMetricsWithRange(ImmutableMap.of(), metricMaximumsFail, TrinoStatus.UNHEALTHY);
 
-        Map<String, Float> metricMinimumsPass = ImmutableMap.of("trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount", 0.5f);
+        Map<String, Float> metricMinimumsPass = ImmutableMap.of(LEGACY_ACTIVE_NODE_COUNT_METRIC, 0.5f);
         testMetricsWithRange(metricMinimumsPass, ImmutableMap.of(), TrinoStatus.HEALTHY);
 
-        Map<String, Float> metricMaximumsPass = ImmutableMap.of("trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount", 100f);
+        Map<String, Float> metricMaximumsPass = ImmutableMap.of(LEGACY_ACTIVE_NODE_COUNT_METRIC, 100f);
         testMetricsWithRange(ImmutableMap.of(), metricMaximumsPass, TrinoStatus.HEALTHY);
     }
 
@@ -200,7 +202,7 @@ final class TestClusterStatsMonitor
         backendStateConfiguration.setUsername("test_user");
 
         ProxyBackendConfiguration proxyBackend = new ProxyBackendConfiguration();
-        proxyBackend.setProxyTo("http://localhost:" + trino.getMappedPort(8080));
+        proxyBackend.setProxyTo("http://localhost:" + TRINO.getMappedPort(8080));
         proxyBackend.setName("test_cluster");
 
         MonitorConfiguration monitorConfiguration = new MonitorConfiguration();

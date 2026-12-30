@@ -20,28 +20,34 @@ import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
 import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
 import io.trino.gateway.ha.router.GatewayCookie;
+import io.trino.gateway.ha.router.NoHealthyBackendException;
 import io.trino.gateway.ha.router.OAuth2RoutingStore;
 import io.trino.gateway.ha.router.OAuth2RoutingUtils;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
 import io.trino.gateway.ha.router.RoutingManager;
+import io.trino.gateway.ha.router.TrinoRequestUser;
 import io.trino.gateway.ha.router.schema.RoutingSelectorResponse;
 import io.trino.gateway.ha.transaction.TransactionAwarenessService;
 import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletRequestWrapper;
+import jakarta.ws.rs.HttpMethod;
 import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 
+import java.net.URLDecoder;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Stream;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static io.trino.gateway.ha.handler.HttpUtils.SPOOLED_BACKEND_PARAMETER;
+import static io.trino.gateway.ha.handler.HttpUtils.TRINO_REQUEST_USER;
 import static io.trino.gateway.ha.handler.HttpUtils.USER_HEADER;
+import static io.trino.gateway.ha.handler.HttpUtils.V1_SPOOLED_PATH;
 import static io.trino.gateway.ha.handler.ProxyUtils.buildUriWithNewCluster;
 import static io.trino.gateway.ha.handler.ProxyUtils.extractQueryIdIfPresent;
+import static jakarta.ws.rs.core.MediaType.TEXT_PLAIN_TYPE;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 public class RoutingTargetHandler
@@ -51,9 +57,8 @@ public class RoutingTargetHandler
     private final OAuth2RoutingStore oauth2RoutingStore;
     private final RoutingGroupSelector routingGroupSelector;
     private final String defaultRoutingGroup;
+    private final boolean unmatchedRequestFallbackEnabled;
     private final List<String> statementPaths;
-    private final boolean requestAnalyserClientsUseV2Format;
-    private final int requestAnalyserMaxBodySize;
     private final boolean cookiesEnabled;
     private final boolean oauth2RoutingEnabled;
     private TransactionAwarenessService transactionAwareness;
@@ -75,9 +80,8 @@ public class RoutingTargetHandler
         this.oauth2RoutingStore = requireNonNull(oauth2RoutingStore);
         this.routingGroupSelector = requireNonNull(routingGroupSelector);
         this.defaultRoutingGroup = haGatewayConfiguration.getRouting().getDefaultRoutingGroup();
+        this.unmatchedRequestFallbackEnabled = haGatewayConfiguration.getRouting().isUnmatchedRequestFallbackEnabled();
         statementPaths = requireNonNull(haGatewayConfiguration.getStatementPaths());
-        requestAnalyserClientsUseV2Format = haGatewayConfiguration.getRequestAnalyzerConfig().isClientsUseV2Format();
-        requestAnalyserMaxBodySize = haGatewayConfiguration.getRequestAnalyzerConfig().getMaxBodySize();
         cookiesEnabled = !haGatewayConfiguration.getTransactionAwareness().isEnabled() && haGatewayConfiguration.getGatewayCookieConfiguration().isEnabled();
         oauth2RoutingEnabled = haGatewayConfiguration.getRouting().isOauth2RoutingEnabled();
     }
@@ -94,13 +98,17 @@ public class RoutingTargetHandler
     {
         Optional<String> pinned = Optional.empty();
         if (oauth2RoutingEnabled) {
-            Optional<String> id = oauth2RoutingId(request);
-            if (id.isPresent()) {
-                pinned = oauth2RoutingStore.findBackend(id.orElseThrow());
+            Optional<String> pinKey = oauth2PinKey(request);
+            if (pinKey.isPresent()) {
+                pinned = oauth2RoutingStore.findBackend(pinKey.orElseThrow());
                 if (pinned.isEmpty() || !transactionAwareness.isPooledBackendAvailable(request, pinned.orElseThrow())) {
-                    oauth2RoutingStore.removeBackend(id.orElseThrow());
+                    oauth2RoutingStore.removeBackend(pinKey.orElseThrow());
                     throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));
                 }
+            }
+            else if (request.getRequestURI().startsWith(OAuth2RoutingUtils.OAUTH2_TOKEN_PATH_PREFIX)) {
+                // An exchange with an id Trino never mints has no owner, so it must not reach an arbitrary member
+                throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));
             }
         }
         return transactionAwareness.resolve(request, pinned);
@@ -108,38 +116,107 @@ public class RoutingTargetHandler
 
     private RoutingTargetResponse resolveWithoutTransactions(HttpServletRequest request)
     {
-        Optional<String> queryId = extractQueryIdIfPresent(request, statementPaths, requestAnalyserClientsUseV2Format, requestAnalyserMaxBodySize);
-        Optional<String> previousCluster = getPreviousCluster(queryId, request);
+        Optional<String> queryId = extractQueryIdIfPresent(request, statementPaths);
+        // OAuth2 token-exchange pinning comes first, since its redirects can carry a query ID in a parameter
+        Optional<String> knownCluster = (oauth2RoutingEnabled ? getOAuth2StickyBackend(request) : Optional.<String>empty())
+                // Segment URIs also carry the query ID, but the Trino cluster named in them is used
+                // first, so segment requests do not read the query history
+                .or(() -> getValidatedSpooledBackend(request))
+                .or(() -> queryId.isPresent() ? queryId.map(routingManager::findBackendForQueryId) : getPreviousCluster(request));
+        RoutingTargetResponse response = knownCluster
+                .map(cluster -> knownClusterResponse(cluster, request))
+                .orElseGet(() -> resolveNonStickyRouting(queryId, request));
+        logRewrite(response.routingDestination().clusterHost(), request);
+        return response;
+    }
 
-        RoutingTargetResponse routingTargetResponse = previousCluster.map(cluster -> {
-            String routingGroup = queryId.map(routingManager::findRoutingGroupForQueryId)
-                    .orElse(defaultRoutingGroup);
-            String externalUrl = queryId.map(routingManager::findExternalUrlForQueryId)
-                    .orElse(cluster);
-            return new RoutingTargetResponse(
-                    new RoutingDestination(routingGroup, cluster, buildUriWithNewCluster(cluster, request), externalUrl),
-                    request);
-        }).orElseGet(() -> getRoutingTargetResponse(request));
+    /// Routes to a Trino cluster that is already known for the request. A statement submission, such
+    /// as a `kill_query` call, gets the routing group and external URL from the configuration of that
+    /// Trino cluster, so its query history row and query link in the web UI match it. Only statement
+    /// submissions record these values, so other requests, such as the polls of a running query, skip
+    /// the lookup. Falls back to the default routing group and the cluster URL for a Trino cluster
+    /// that is no longer configured.
+    private RoutingTargetResponse knownClusterResponse(String cluster, HttpServletRequest request)
+    {
+        String routingGroup = defaultRoutingGroup;
+        String externalUrl = cluster;
+        if (isStatementSubmission(request)) {
+            Optional<ProxyBackendConfiguration> configuration = routingManager.findBackendConfiguration(cluster);
+            routingGroup = configuration.map(ProxyBackendConfiguration::getRoutingGroup).orElse(defaultRoutingGroup);
+            externalUrl = configuration.map(ProxyBackendConfiguration::getExternalUrl).orElse(cluster);
+        }
+        return new RoutingTargetResponse(
+                new RoutingDestination(routingGroup, cluster, buildUriWithNewCluster(cluster, request), externalUrl),
+                request);
+    }
 
-        logRewrite(routingTargetResponse.routingDestination().clusterHost(), request);
-        return routingTargetResponse;
+    /// Resolves the routing target when no Trino cluster is known for the request.
+    ///
+    /// A request that carries a query ID targets an already submitted query rather than creating a
+    /// new one. [RoutingManager#findBackendForQueryId(String)] returns null when it cannot resolve a
+    /// Trino cluster for that ID, for example when the query is not in the query history and the
+    /// default routing group has no active Trino cluster to fall back to. Routing such a request as
+    /// a new query would send the poll to an unrelated Trino cluster or reject it as if it were a new
+    /// submission, so it gets a clean `404 Not Found` instead.
+    ///
+    /// [RoutingManager#findBackendForQueryId(String)] also returns null when the Trino clusters of
+    /// the default routing group cannot be loaded. That failure is only logged there, so the client
+    /// gets the same 404. A failed query history lookup does not lead here, since the routing
+    /// manager then uses the coordinator ID or the default routing group.
+    ///
+    /// A `kill_query` statement carries the ID of another query in its body, but it is itself a new
+    /// statement submission. It keeps routing as a new query, so the Trino cluster returns a regular
+    /// Trino error when the ID is unknown.
+    private RoutingTargetResponse resolveNonStickyRouting(Optional<String> queryId, HttpServletRequest request)
+    {
+        if (queryId.isPresent() && !isStatementSubmission(request)) {
+            throw new WebApplicationException(
+                    Response.status(Response.Status.NOT_FOUND)
+                            .type(TEXT_PLAIN_TYPE)
+                            .entity("Could not find any backend for query id: " + queryId.get())
+                            .build());
+        }
+        return getRoutingTargetResponse(request);
     }
 
     private RoutingTargetResponse getRoutingTargetResponse(HttpServletRequest request)
     {
         RoutingSelectorResponse routingDestination = routingGroupSelector.findRoutingDestination(request);
-        return getRoutingTargetResponse(request, routingDestination);
-    }
-
-    private RoutingTargetResponse getRoutingTargetResponse(HttpServletRequest request, RoutingSelectorResponse routingDestination)
-    {
         String user = request.getHeader(USER_HEADER);
 
-        // This falls back on default routing group backend if there is no cluster found for the routing group.
-        String routingGroup = !isNullOrEmpty(routingDestination.routingGroup())
-                ? routingDestination.routingGroup()
-                : defaultRoutingGroup;
-        ProxyBackendConfiguration backendConfiguration = routingManager.provideBackendConfiguration(routingGroup, user);
+        if (!isNullOrEmpty(routingDestination.rejectReason()) && isStatementSubmission(request)) {
+            String resolvedUser = Optional.ofNullable((TrinoRequestUser) request.getAttribute(TRINO_REQUEST_USER))
+                    .flatMap(TrinoRequestUser::getUser)
+                    .orElse(user);
+            log.debug("Rejecting query submission from user [%s]: %s", resolvedUser, routingDestination.rejectReason());
+            throw new WebApplicationException(Response.status(Response.Status.BAD_REQUEST)
+                    .type(TEXT_PLAIN_TYPE)
+                    .entity(routingDestination.rejectReason())
+                    .build());
+        }
+
+        String routingGroup = routingDestination.routingGroup();
+        if (isNullOrEmpty(routingGroup)) {
+            if (!unmatchedRequestFallbackEnabled && isStatementSubmission(request)) {
+                log.debug("Rejecting query submission: it matched no routing rule or routing group header");
+                throw new WebApplicationException(Response.status(Response.Status.BAD_REQUEST)
+                        .type(TEXT_PLAIN_TYPE)
+                        .entity("Request did not resolve to a routing group and fallback to the default routing group is disabled")
+                        .build());
+            }
+            routingGroup = defaultRoutingGroup;
+        }
+        ProxyBackendConfiguration backendConfiguration;
+        try {
+            backendConfiguration = routingManager.provideBackendConfiguration(routingGroup, user);
+        }
+        catch (NoHealthyBackendException e) {
+            log.debug("Rejecting request for routing group [%s]: %s", routingGroup, e.getMessage());
+            throw new WebApplicationException(Response.status(Response.Status.SERVICE_UNAVAILABLE)
+                    .type(TEXT_PLAIN_TYPE)
+                    .entity(e.getMessage())
+                    .build());
+        }
         String clusterHost = backendConfiguration.getProxyTo();
         String externalUrl = backendConfiguration.getExternalUrl();
         // Apply headers from RoutingDestination if there are any
@@ -151,62 +228,17 @@ public class RoutingTargetHandler
 
     public static HttpServletRequest withRoutingHeaders(HttpServletRequest request, Map<String, String> headers)
     {
-        return headers.isEmpty() ? request : new HeaderModifyingRequestWrapper(request, headers);
+        return headers.isEmpty() ? request : new HeaderOverrideRequestWrapper(request, headers);
     }
 
-    /**
-     * A wrapper for HttpServletRequest that allows modifying multiple headers.
-     */
-    private static class HeaderModifyingRequestWrapper
-            extends HttpServletRequestWrapper
+    private boolean isStatementSubmission(HttpServletRequest request)
     {
-        private final Map<String, String> customHeaders;
-
-        private HeaderModifyingRequestWrapper(HttpServletRequest request, Map<String, String> customHeaders)
-        {
-            super(request);
-            this.customHeaders = customHeaders;
-        }
-
-        @Override
-        public String getHeader(String name)
-        {
-            if (customHeaders.containsKey(name)) {
-                return customHeaders.get(name);
-            }
-            return super.getHeader(name);
-        }
-
-        @Override
-        public Enumeration<String> getHeaders(String name)
-        {
-            if (customHeaders.containsKey(name)) {
-                return Collections.enumeration(List.of(customHeaders.get(name)));
-            }
-            return super.getHeaders(name);
-        }
-
-        @Override
-        public Enumeration<String> getHeaderNames()
-        {
-            return Collections.enumeration(
-                    Stream.concat(Collections.list(super.getHeaderNames()).stream(), customHeaders.keySet().stream())
-                            .distinct()
-                            .toList());
-        }
+        return HttpMethod.POST.equalsIgnoreCase(request.getMethod())
+                && statementPaths.stream().anyMatch(request.getRequestURI()::startsWith);
     }
 
-    private Optional<String> getPreviousCluster(Optional<String> queryId, HttpServletRequest request)
+    private Optional<String> getPreviousCluster(HttpServletRequest request)
     {
-        if (oauth2RoutingEnabled) {
-            Optional<String> oauthBackend = getOAuth2StickyBackend(request);
-            if (oauthBackend.isPresent()) {
-                return oauthBackend;
-            }
-        }
-        if (queryId.isPresent()) {
-            return queryId.map(routingManager::findBackendForQueryId);
-        }
         if (cookiesEnabled && request.getCookies() != null) {
             List<GatewayCookie> cookies = Arrays.stream(request.getCookies())
                     .filter(c -> c.getName().startsWith(GatewayCookie.PREFIX))
@@ -223,69 +255,114 @@ public class RoutingTargetHandler
         return Optional.empty();
     }
 
-    /**
-     * Pins an in-flight Trino OAuth2 token-exchange request to the coordinator that minted its
-     * {@code authId}. Covers all three gateway legs of the handshake — the driver poll, the browser
-     * initiate, and the browser callback (keyed by the {@code authIdHash} inside its {@code state}).
-     * Returns:
-     * <ul>
-     *   <li>a present backend — route the request there (the sticky coordinator is active and healthy);</li>
-     *   <li>empty — not a pinnable token-exchange request, or no pin recorded yet on this gateway
-     *       (fall through to normal routing; the 401 challenge handler records the pin).</li>
-     * </ul>
-     * If a pin exists but its coordinator is no longer active and healthy — deactivated, unhealthy, or
-     * removed from the fleet — the pin is dropped and the client is forced to re-authenticate, since
-     * only the minting coordinator holds the exchange state and the handshake cannot be recovered on
-     * another backend.
-     */
-    private Optional<String> getOAuth2StickyBackend(HttpServletRequest request)
+    /// The Trino cluster named in the `spooledBackend` parameter of a `/v1/spooled` request. The
+    /// gateway adds the parameter to the segment URIs in `ProxyRequestHandler.rewriteSpooledSegmentUris`.
+    /// Only a configured Trino cluster is returned, so the parameter cannot route to an arbitrary
+    /// host. Deactivated Trino clusters are included, so result collection of a running query can
+    /// finish while a Trino cluster is drained. When the Trino clusters cannot be loaded, routing
+    /// falls back to the query ID that the segment URI also carries.
+    private Optional<String> getValidatedSpooledBackend(HttpServletRequest request)
     {
-        String oauthId = oauth2RoutingId(request).orElse(null);
-        if (oauthId == null) {
+        if (request.getRequestURI() == null || !request.getRequestURI().startsWith(V1_SPOOLED_PATH + "/")) {
             return Optional.empty();
         }
-        String pinnedBackend = oauth2RoutingStore.findBackend(oauthId).orElse(null);
+        Optional<String> backendName = queryParameter(request.getQueryString(), SPOOLED_BACKEND_PARAMETER);
+        try {
+            return backendName.flatMap(routingManager::findBackendByName)
+                    .map(ProxyBackendConfiguration::getProxyTo);
+        }
+        catch (RuntimeException e) {
+            // The Trino clusters can fail to load from the database. Routing then falls back to the query ID.
+            // The name comes from the client, so it is not logged. The reroute log line shows the encoded query string.
+            log.warn("Failed to look up the Trino cluster of a spooled segment request, routing falls back to the query ID: %s", e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /// Reads the parameter from the query string only, unlike [HttpServletRequest#getParameter],
+    /// which also reads the body of a form-encoded POST.
+    private static Optional<String> queryParameter(String queryString, String name)
+    {
+        if (isNullOrEmpty(queryString)) {
+            return Optional.empty();
+        }
+        for (String pair : queryString.split("&")) {
+            int separator = pair.indexOf('=');
+            if (separator > 0 && pair.substring(0, separator).equals(name)) {
+                try {
+                    String value = URLDecoder.decode(pair.substring(separator + 1), UTF_8);
+                    return value.isEmpty() ? Optional.empty() : Optional.of(value);
+                }
+                catch (IllegalArgumentException e) {
+                    return Optional.empty();
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /// Pins an in-flight Trino OAuth2 token-exchange request to the coordinator that minted its
+    /// `authId`. Covers all three gateway legs of the handshake — the driver poll, the browser
+    /// initiate, and the browser callback (keyed by the `authIdHash` inside its `state`).
+    /// Returns:
+    ///
+    /// - a present backend: route the request there (the pinned coordinator is active
+    /// and healthy);
+    /// - empty: not a pinnable token-exchange request, or no pin recorded yet on this gateway
+    /// (fall through to normal routing; the 401 challenge handler records the pin).
+    ///
+    /// If the pinned coordinator is deactivated, unhealthy or removed from the fleet (see
+    /// [RoutingManager#isBackendActiveAndHealthy(String)]), the pin is dropped and the client is forced to
+    /// re-authenticate, since only the minting coordinator holds the exchange state.
+    private Optional<String> getOAuth2StickyBackend(HttpServletRequest request)
+    {
+        String pinKey = oauth2PinKey(request).orElse(null);
+        if (pinKey == null) {
+            return Optional.empty();
+        }
+        String pinnedBackend = oauth2RoutingStore.findBackend(pinKey).orElse(null);
         if (pinnedBackend == null) {
             return Optional.empty();
         }
-        // Route to the pinned coordinator only while it is still active and healthy. Deactivation is a
-        // deliberate operator signal to stop sending it traffic, so an inactive coordinator is treated
-        // as unavailable even if it is otherwise healthy; an unhealthy or removed coordinator is
-        // likewise unavailable. Only the minting coordinator holds this handshake's in-memory exchange
-        // state, so when it is unavailable the pin cannot be recovered on another backend — drop it and
-        // force re-auth.
         if (routingManager.isBackendActiveAndHealthy(pinnedBackend)) {
             return Optional.of(pinnedBackend);
         }
-        oauth2RoutingStore.removeBackend(oauthId);
-        log.warn("OAuth2 pinned backend [%s] is unavailable for [%s]; forcing re-auth", pinnedBackend, request.getRequestURI());
+        oauth2RoutingStore.removeBackend(pinKey);
+        log.warn("OAuth2 pinned backend [%s] is unavailable for [%s]; forcing re-auth",
+                pinnedBackend,
+                OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString()));
         throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));
     }
 
-    /**
-     * The pin key for an in-flight token-exchange request: from the path for the driver poll
-     * ({@code /oauth2/token/{authId}}) and the browser initiate
-     * ({@code /oauth2/token/initiate/{authIdHash}}), or from the {@code state} parameter for the
-     * browser callback ({@code /oauth2/callback}). Empty for anything else.
-     */
-    private Optional<String> oauth2RoutingId(HttpServletRequest request)
+    /// The pin-store lookup key for an in-flight token-exchange request: from the path for the driver
+    /// poll (`/oauth2/token/{authId}`) and the browser initiate
+    /// (`/oauth2/token/initiate/{authIdHash}`), or from the `state` parameter for the
+    /// browser callback (`/oauth2/callback`). Empty for anything else.
+    private Optional<String> oauth2PinKey(HttpServletRequest request)
     {
         String path = request.getRequestURI();
-        Optional<String> callbackId = OAuth2RoutingUtils.oauthIdFromCallback(path, request.getQueryString());
-        if (callbackId.isPresent()) {
-            return callbackId;
+        Optional<String> callbackKey = OAuth2RoutingUtils.pinKeyFromCallback(path, request.getQueryString());
+        if (callbackKey.isPresent()) {
+            return callbackKey;
         }
-        return OAuth2RoutingUtils.oauthIdFromRequestPath(path);
+        return OAuth2RoutingUtils.pinKeyFromRequestPath(path);
     }
 
     private void logRewrite(String newBackend, HttpServletRequest request)
     {
-        log.info("Rerouting [%s://%s:%s%s%s]--> [%s]",
+        log.info("Rerouting [%s://%s:%s%s]--> [%s]",
                 request.getScheme(),
                 request.getRemoteHost(),
                 request.getServerPort(),
-                request.getRequestURI(),
-                (request.getQueryString() != null ? "?" + request.getQueryString() : ""),
-                buildUriWithNewCluster(newBackend, request));
+                OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString()),
+                redactedRewriteTarget(newBackend, request));
+    }
+
+    /// The rewrite target for the reroute log line: `newBackend` plus the redacted path/query.
+    /// Unlike [ProxyUtils#buildUriWithNewCluster], it must not carry the real `authId`,
+    /// `authIdHash` or `state`, because a log reader could lift the handshake id from it.
+    static String redactedRewriteTarget(String newBackend, HttpServletRequest request)
+    {
+        return newBackend + OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString());
     }
 }

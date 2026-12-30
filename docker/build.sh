@@ -10,7 +10,7 @@ Builds the Trino Gateway Docker image
 -h       Display help
 -a       Build the specified comma-separated architectures, defaults to amd64,arm64
 -r       Build the specified Trino Gateway release version, downloads all required artifacts
--j       Build the Trino Gateway release with specified Temurin JDK release
+-j       Build the Trino Gateway release with specified Corretto JDK release, for example: 25.0.5.1.2
 
 Environment:
 TRINO_GATEWAY_JAR   Path to a prebuilt gateway-ha-<version>-jar-with-dependencies.jar
@@ -33,9 +33,18 @@ SOURCE_DIR="${SCRIPT_DIR}/.."
 
 ARCHITECTURES=(amd64 arm64)
 TRINO_GATEWAY_VERSION=
-JDK_RELEASE_NAME=$(cat "${SOURCE_DIR}/.java-version")
 # necessary to allow version parsing from the pom file
 MVNW_VERBOSE=false
+
+# The Corretto release is read directly from the pom so that packaging a
+# prebuilt jar does not require Java or Maven. Allow overriding it explicitly.
+CORRETTO_RELEASE="${TRINO_GATEWAY_CORRETTO_RELEASE:-}"
+if [[ -z "${CORRETTO_RELEASE}" ]]; then
+    CORRETTO_RELEASE=$(sed -n 's:.*<corretto\.release>\([^<]*\)</corretto\.release>.*:\1:p' "${SOURCE_DIR}/pom.xml" | head -n 1)
+fi
+if [[ -z "${CORRETTO_RELEASE}" ]]; then
+    CORRETTO_RELEASE=$("${SOURCE_DIR}/mvnw" -f "${SOURCE_DIR}/pom.xml" --quiet help:evaluate -Dexpression=corretto.release -DforceStdout --raw-streams)
+fi
 
 while getopts ":a:h:r:j:" o; do
     case "${o}" in
@@ -50,7 +59,7 @@ while getopts ":a:h:r:j:" o; do
             exit 0
             ;;
         j)
-            JDK_RELEASE_NAME="${OPTARG}"
+            CORRETTO_RELEASE="${OPTARG}"
             ;;
         *)
             usage
@@ -71,22 +80,20 @@ function check_environment() {
     fi
 }
 
-function temurin_jdk_link() {
-  JDK_RELEASE_NAME="${1}"
-  ARCH="${2}"
+function corretto_jdk_link() {
+    local release="${1}"
+    local arch
 
-  case "${ARCH}" in
-    arm64)
-      echo "https://api.adoptium.net/v3/binary/version/${JDK_RELEASE_NAME}/linux/aarch64/jdk/hotspot/normal/eclipse?project=jdk"
-    ;;
-    amd64)
-      echo "https://api.adoptium.net/v3/binary/version/${JDK_RELEASE_NAME}/linux/x64/jdk/hotspot/normal/eclipse?project=jdk"
-    ;;
-  *)
-    echo "${ARCH} is not supported for Docker image"
-    exit 1
-    ;;
-  esac
+    case "${2}" in
+        arm64) arch=aarch64 ;;
+        amd64) arch=x64 ;;
+        *)
+            echo "${2} is not supported for Docker image" >&2
+            exit 1
+            ;;
+    esac
+
+    echo "https://corretto.aws/downloads/resources/${release}/amazon-corretto-${release}-linux-${arch}.tar.gz"
 }
 
 check_environment
@@ -136,14 +143,15 @@ if [[ -n "${TRINO_GATEWAY_IMAGE_SOURCE:-}" ]]; then
 fi
 
 for arch in "${ARCHITECTURES[@]}"; do
-    echo "🫙  Building the image for $arch with Temurin JDK release ${JDK_RELEASE_NAME}"
+    echo "🫙  Building the image for $arch with Corretto JDK release ${CORRETTO_RELEASE}"
+    jdk_download_link=$(corretto_jdk_link "${CORRETTO_RELEASE}" "${arch}")
     DOCKER_BUILDKIT=1 \
     docker build \
         "${WORK_DIR}" \
         ${IMAGE_LABEL_ARGS[@]+"${IMAGE_LABEL_ARGS[@]}"} \
         --pull \
-        --build-arg JDK_RELEASE_NAME="${JDK_RELEASE_NAME}" \
-        --build-arg JDK_DOWNLOAD_LINK="$(temurin_jdk_link "jdk-${JDK_RELEASE_NAME}" "${arch}")" \
+        --build-arg JDK_VERSION="${CORRETTO_RELEASE}" \
+        --build-arg JDK_DOWNLOAD_LINK="${jdk_download_link}" \
         --build-arg TRINO_GATEWAY_BASE_IMAGE="${TRINO_GATEWAY_BASE_IMAGE}" \
         --build-arg TRINO_GATEWAY_BUILD_IMAGE="${TRINO_GATEWAY_BUILD_IMAGE}" \
         --platform "linux/$arch" \
@@ -161,8 +169,8 @@ for arch in "${ARCHITECTURES[@]}"; do
         docker build \
             "${WORK_DIR}" \
             ${IMAGE_LABEL_ARGS[@]+"${IMAGE_LABEL_ARGS[@]}"} \
-            --build-arg JDK_RELEASE_NAME="${JDK_RELEASE_NAME}" \
-            --build-arg JDK_DOWNLOAD_LINK="$(temurin_jdk_link "jdk-${JDK_RELEASE_NAME}" "${arch}")" \
+            --build-arg JDK_VERSION="${CORRETTO_RELEASE}" \
+            --build-arg JDK_DOWNLOAD_LINK="${jdk_download_link}" \
             --build-arg TRINO_GATEWAY_BASE_IMAGE="${TRINO_GATEWAY_BASE_IMAGE}" \
             --build-arg TRINO_GATEWAY_BUILD_IMAGE="${TRINO_GATEWAY_BUILD_IMAGE}" \
             --platform "linux/$arch" \

@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.clustermonitor;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpClient.HttpResponseFuture;
@@ -26,6 +24,8 @@ import io.airlift.units.Duration;
 import io.trino.gateway.ha.clustermonitor.ExternalLoad.RawMemorySample;
 import io.trino.gateway.ha.config.MonitorConfiguration;
 import jakarta.annotation.Nullable;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.net.URI;
@@ -52,25 +52,23 @@ import static io.airlift.http.client.StringResponseHandler.createStringResponseH
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
-/**
- * Optional load source for pooled routing. It reads queued queries, running queries, and
- * query memory for all backends from a Prometheus-compatible HTTP API, and writes them into
- * {@link ClusterStats#externalLoad()} of each backend. It never changes the health status or the load
- * fields of the monitor, so other consumers of the statistics see no change.
- * <p>
- * Each refresh sends one instant query for each configured metric, independent of the number of
- * backends. Each series must have a {@code backend} label equal to the backend name.
- * <p>
- * When the source is enabled, it is the only source of load for the refresh:
- * <ul>
- * <li>The queued and running counts are one pair. If either value is not available for a backend,
- * the counts of that backend are unknown, and load-aware routing gives it the highest load.</li>
- * <li>The reserved and maximum memory are one pair. If either value is not available, both are unknown,
- * and running queries count at full weight. Memory from the monitor is never mixed in.</li>
- * <li>Values from an earlier refresh are never kept. A failed query makes its metric unknown for
- * all backends for that refresh.</li>
- * </ul>
- */
+/// Optional load source for pooled routing. It reads queued queries, running queries, and
+/// query memory for all backends from a Prometheus-compatible HTTP API, and writes them into
+/// {@link ClusterStats#externalLoad()} of each backend. It never changes the health status or the load
+/// fields of the monitor, so other consumers of the statistics see no change.
+/// <p>
+/// Each refresh sends one instant query for each configured metric, independent of the number of
+/// backends. Each series must have a {@code backend} label equal to the backend name.
+/// <p>
+/// When the source is enabled, it is the only source of load for the refresh:
+/// <ul>
+/// <li>The queued and running counts are one pair. If either value is not available for a backend,
+/// the counts of that backend are unknown, and load-aware routing gives it the highest load.</li>
+/// <li>The reserved and maximum memory are one pair. If either value is not available, both are unknown,
+/// and running queries count at full weight. Memory from the monitor is never mixed in.</li>
+/// <li>Values from an earlier refresh are never kept. A failed query makes its metric unknown for
+/// all backends for that refresh.</li>
+/// </ul>
 public class PrometheusClusterLoadSource
 {
     private static final Logger log = Logger.get(PrometheusClusterLoadSource.class);
@@ -96,9 +94,7 @@ public class PrometheusClusterLoadSource
         this(httpClient, configuration, true);
     }
 
-    /**
-     * @param loadAwareRoutingEnabled when false, the source is disabled, because nothing reads its values
-     */
+    /// @param loadAwareRoutingEnabled when false, the source is disabled, because nothing reads its values
     public PrometheusClusterLoadSource(HttpClient httpClient, MonitorConfiguration configuration, boolean loadAwareRoutingEnabled)
     {
         this(httpClient, configuration, loadAwareRoutingEnabled, false);
@@ -148,10 +144,8 @@ public class PrometheusClusterLoadSource
         return queryUri.isPresent();
     }
 
-    /**
-     * Returns the statistics with load from this source. Returns the input unchanged when the source is
-     * disabled. Never throws.
-     */
+    /// Returns the statistics with load from this source. Returns the input unchanged when the source is
+    /// disabled. Never throws.
     public List<ClusterStats> enrich(List<ClusterStats> stats)
     {
         if (queryUri.isEmpty()) {
@@ -334,12 +328,10 @@ public class PrometheusClusterLoadSource
 
     record Sample(double value, long timestampMillis) {}
 
-    /**
-     * Parses an instant vector response into a value for each {@code backend} label, with the number of
-     * series and of series without that label. Returns empty when
-     * the response is not a successful vector. A backend with more than one series, or with a value that
-     * is not a finite number at least zero, is left out.
-     */
+    /// Parses an instant vector response into a value for each {@code backend} label, with the number of
+    /// series and of series without that label. Returns empty when
+    /// the response is not a successful vector. A backend with more than one series, or with a value that
+    /// is not a finite number at least zero, is left out.
     @VisibleForTesting
     static Optional<Vector> parse(String body)
     {

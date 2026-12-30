@@ -17,6 +17,7 @@ import io.airlift.units.Duration;
 
 import java.util.Map;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class RoutingConfiguration
@@ -30,22 +31,35 @@ public class RoutingConfiguration
     private Map<String, String> hostnameToPool = Map.of();
     private Map<String, String> hostnameSuffixToPool = Map.of();
 
-    /**
-     * Protocol the proxy asserts to Trino in {@code X-Forwarded-Proto}, instead of the scheme of
-     * the connection it received. Set to {@code https} when a load balancer in front of the
-     * Gateway terminates TLS and forwards plain HTTP, so that a coordinator running
-     * {@code http-server.process-forwarded=true} still authenticates and builds next URIs with the
-     * external scheme. {@code null} forwards the connection scheme.
-     */
+    /// Protocol the proxy asserts to Trino in {@code X-Forwarded-Proto}, instead of the scheme of
+    /// the connection it received. Set to {@code https} when a load balancer in front of the
+    /// Gateway terminates TLS and forwards plain HTTP, so that a coordinator running
+    /// {@code http-server.process-forwarded=true} still authenticates and builds next URIs with the
+    /// external scheme. {@code null} forwards the connection scheme.
     private String forwardedProto;
 
-    /**
-     * Port the proxy asserts to Trino in {@code X-Forwarded-Port}, instead of the port of the
-     * connection it received. Pair with {@link #forwardedProto} behind a load balancer that
-     * terminates TLS: the external port is what next URIs must carry. {@code null} forwards the
-     * connection port.
-     */
+    /// Port the proxy asserts to Trino in {@code X-Forwarded-Port}, instead of the port of the
+    /// connection it received. Pair with {@link #forwardedProto} behind a load balancer that
+    /// terminates TLS: the external port is what next URIs must carry. {@code null} forwards the
+    /// connection port.
     private Integer forwardedPort;
+
+    // Default false. If true, pooled routing orders eligible members by load (queued queries plus
+    // running queries, plus extra weight for memory pressure), after health. See BackendLoad.
+    private boolean loadAwarePooledRoutingEnabled;
+    private boolean orgAffinityPooledRoutingEnabled;
+    private double affinityMaxMemoryPressure = 0.85;
+    private double affinityMemoryPressureExit = 0.70;
+    private int affinityMemoryOverloadConsecutiveSamples = 2;
+
+    // On (default): a query submission matching no routing rule or header goes to the default routing group.
+    // Off: such a query submission is rejected, so every query must be explicitly routed. Other requests
+    // (Web UI, OAuth2) still go to the default routing group.
+    private boolean unmatchedRequestFallbackEnabled = true;
+
+    // On (default): a routing group with no healthy backend falls back to the default routing group.
+    // Off: the request is rejected, so it never lands on a backend outside the group it asked for.
+    private boolean unavailableGroupFallbackEnabled = true;
 
     // Off (default, opt-in dark launch): when on, the gateway pins every request of a Trino
     // OAuth2 token-exchange handshake (the driver's /oauth2/token/{authId} poll loop and the
@@ -55,13 +69,8 @@ public class RoutingConfiguration
     // See OAuth2RoutingUtils.
     private boolean oauth2RoutingEnabled;
 
-    // Default false. If true, pooled routing orders eligible members by load (queued queries plus
-    // running queries, plus extra weight for memory pressure), after health. See BackendLoad.
-    private boolean loadAwarePooledRoutingEnabled;
-    private boolean orgAffinityPooledRoutingEnabled;
-    private double affinityMaxMemoryPressure = 0.85;
-    private double affinityMemoryPressureExit = 0.70;
-    private int affinityMemoryOverloadConsecutiveSamples = 2;
+    // Per gateway instance
+    private double oauth2RoutingMaxPinWritesPerSecond = 2000;
 
     public Duration getAsyncTimeout()
     {
@@ -103,10 +112,8 @@ public class RoutingConfiguration
         this.hostnameToPool = Map.copyOf(hostnameToPool);
     }
 
-    /**
-     * A suffix maps exactly one leading DNS label to its pool, excluding the apex and nested hosts.
-     * Use only for domains whose tenant placements share one pool.
-     */
+    /// A suffix maps exactly one leading DNS label to its pool, excluding the apex and nested hosts.
+    /// Use only for domains whose tenant placements share one pool.
     public Map<String, String> getHostnameSuffixToPool()
     {
         return hostnameSuffixToPool;
@@ -135,16 +142,6 @@ public class RoutingConfiguration
     public void setForwardedPort(Integer forwardedPort)
     {
         this.forwardedPort = forwardedPort;
-    }
-
-    public boolean isOauth2RoutingEnabled()
-    {
-        return oauth2RoutingEnabled;
-    }
-
-    public void setOauth2RoutingEnabled(boolean oauth2RoutingEnabled)
-    {
-        this.oauth2RoutingEnabled = oauth2RoutingEnabled;
     }
 
     public boolean isLoadAwarePooledRoutingEnabled()
@@ -205,5 +202,48 @@ public class RoutingConfiguration
         if (affinityMemoryOverloadConsecutiveSamples < 1) {
             throw new IllegalArgumentException("affinityMemoryOverloadConsecutiveSamples must be positive");
         }
+    }
+
+    public boolean isUnmatchedRequestFallbackEnabled()
+    {
+        return unmatchedRequestFallbackEnabled;
+    }
+
+    public void setUnmatchedRequestFallbackEnabled(boolean unmatchedRequestFallbackEnabled)
+    {
+        this.unmatchedRequestFallbackEnabled = unmatchedRequestFallbackEnabled;
+    }
+
+    public boolean isUnavailableGroupFallbackEnabled()
+    {
+        return unavailableGroupFallbackEnabled;
+    }
+
+    public void setUnavailableGroupFallbackEnabled(boolean unavailableGroupFallbackEnabled)
+    {
+        this.unavailableGroupFallbackEnabled = unavailableGroupFallbackEnabled;
+    }
+
+    public boolean isOauth2RoutingEnabled()
+    {
+        return oauth2RoutingEnabled;
+    }
+
+    public void setOauth2RoutingEnabled(boolean oauth2RoutingEnabled)
+    {
+        this.oauth2RoutingEnabled = oauth2RoutingEnabled;
+    }
+
+    public double getOauth2RoutingMaxPinWritesPerSecond()
+    {
+        return oauth2RoutingMaxPinWritesPerSecond;
+    }
+
+    public void setOauth2RoutingMaxPinWritesPerSecond(double oauth2RoutingMaxPinWritesPerSecond)
+    {
+        checkArgument(Double.isFinite(oauth2RoutingMaxPinWritesPerSecond) && oauth2RoutingMaxPinWritesPerSecond > 0,
+                "routing.oauth2RoutingMaxPinWritesPerSecond must be a finite number > 0, got: %s",
+                oauth2RoutingMaxPinWritesPerSecond);
+        this.oauth2RoutingMaxPinWritesPerSecond = oauth2RoutingMaxPinWritesPerSecond;
     }
 }

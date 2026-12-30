@@ -14,13 +14,16 @@
 package io.trino.gateway.ha.router;
 
 import io.trino.gateway.ha.config.DataStoreConfiguration;
+import io.trino.gateway.ha.config.WriteBufferConfiguration;
 import io.trino.gateway.ha.persistence.FlywayMigration;
 import io.trino.gateway.ha.persistence.JdbcConnectionManager;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 import org.testcontainers.containers.JdbcDatabaseContainer;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.List;
 import java.util.Optional;
@@ -28,17 +31,21 @@ import java.util.Optional;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 abstract class BaseExternalUrlQueryHistoryTest
 {
     private final JdbcDatabaseContainer<?> container;
-    private final QueryHistoryManager queryHistoryManager;
+    private QueryHistoryManager queryHistoryManager;
 
     protected BaseExternalUrlQueryHistoryTest(JdbcDatabaseContainer<?> container)
     {
         this.container = requireNonNull(container, "container is null");
-        this.container.start();
+    }
 
+    @BeforeAll
+    void setUp()
+    {
         DataStoreConfiguration config = new DataStoreConfiguration(
                 container.getJdbcUrl(),
                 container.getUsername(),
@@ -50,7 +57,7 @@ abstract class BaseExternalUrlQueryHistoryTest
                 null);
         FlywayMigration.migrate(config);
         JdbcConnectionManager jdbcConnectionManager = new JdbcConnectionManager(config);
-        queryHistoryManager = new HaQueryHistoryManager(jdbcConnectionManager.getJdbi(), config);
+        queryHistoryManager = new HaQueryHistoryManager(jdbcConnectionManager.getJdbi(), config, new WriteBufferConfiguration());
     }
 
     @AfterAll
@@ -62,10 +69,6 @@ abstract class BaseExternalUrlQueryHistoryTest
     @Test
     void testSubmitQueryWithExternalUrl()
     {
-        // Clear existing data
-        List<QueryHistoryManager.QueryDetail> queryDetails = queryHistoryManager.fetchQueryHistory(Optional.empty());
-        assertThat(queryDetails).isEmpty();
-
         // Create and submit query with external URL
         QueryHistoryManager.QueryDetail queryDetail = new QueryHistoryManager.QueryDetail();
         queryDetail.setQueryId("test-query-123");
@@ -80,41 +83,11 @@ abstract class BaseExternalUrlQueryHistoryTest
         queryHistoryManager.submitQueryDetail(queryDetail);
 
         // Verify the query was stored with external URL
-        queryDetails = queryHistoryManager.fetchQueryHistory(Optional.empty());
-        assertThat(queryDetails).hasSize(1);
-
-        QueryHistoryManager.QueryDetail retrievedQuery = queryDetails.getFirst();
-        assertThat(retrievedQuery.getQueryId()).isEqualTo("test-query-123");
-        assertThat(retrievedQuery.getExternalUrl()).isEqualTo("https://external-gateway.example.com");
-    }
-
-    @Test
-    void testGetExternalUrlByQueryId()
-    {
-        // Create and submit query with external URL
-        QueryHistoryManager.QueryDetail queryDetail = new QueryHistoryManager.QueryDetail();
-        queryDetail.setQueryId("external-url-test-456");
-        queryDetail.setQueryText("SELECT count(*) FROM users");
-        queryDetail.setBackendUrl("http://backend:8080");
-        queryDetail.setUser("admin");
-        queryDetail.setSource("trino-cli");
-        queryDetail.setRoutingGroup("analytics");
-        queryDetail.setExternalUrl("https://analytics-gateway.company.com");
-        queryDetail.setCaptureTime(System.currentTimeMillis());
-
-        queryHistoryManager.submitQueryDetail(queryDetail);
-
-        // Test retrieving external URL by query ID
-        String externalUrl = queryHistoryManager.getExternalUrlForQueryId("external-url-test-456");
-        assertThat(externalUrl).isEqualTo("https://analytics-gateway.company.com");
-    }
-
-    @Test
-    void testGetExternalUrlForNonExistentQuery()
-    {
-        // Test retrieving external URL for non-existent query
-        String externalUrl = queryHistoryManager.getExternalUrlForQueryId("non-existent-query");
-        assertThat(externalUrl).isNull();
+        assertThat(queryHistoryManager.fetchQueryHistory(Optional.empty()))
+                .filteredOn(query -> "test-query-123".equals(query.getQueryId()))
+                .singleElement()
+                .extracting(QueryHistoryManager.QueryDetail::getExternalUrl)
+                .isEqualTo("https://external-gateway.example.com");
     }
 
     @Test
@@ -164,8 +137,9 @@ abstract class BaseExternalUrlQueryHistoryTest
 
         // Verify all queries were stored with correct external URLs
         for (int i = 1; i <= 3; i++) {
-            String externalUrl = queryHistoryManager.getExternalUrlForQueryId("multi-external-url-test-" + i);
-            assertThat(externalUrl).isEqualTo("https://external-" + i + ".example.com");
+            List<QueryHistoryManager.QueryDetail> queryDetails = queryHistoryManager.fetchQueryHistory(Optional.of("user-" + i));
+            assertThat(queryDetails).hasSize(1);
+            assertThat(queryDetails.getFirst().getExternalUrl()).isEqualTo("https://external-" + i + ".example.com");
         }
     }
 

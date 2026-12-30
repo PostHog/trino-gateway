@@ -13,7 +13,6 @@
  */
 package io.trino.gateway.ha.resource;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.Inject;
 import io.trino.gateway.ha.transaction.PoolLifecycleService;
 import io.trino.gateway.ha.transaction.PoolStore;
@@ -29,6 +28,7 @@ import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Context;
+import tools.jackson.databind.JsonNode;
 
 import java.util.List;
 import java.util.UUID;
@@ -36,11 +36,9 @@ import java.util.UUID;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static java.util.Objects.requireNonNull;
 
-/**
- * Versioned pooled member lifecycle protocol (protocol version 1). Absent unless
- * {@code transactionAwareness.pool.enabled} is set; the old rollout and cutover APIs are unaffected.
- * Authentication reuses the existing administration token — no new credential is introduced.
- */
+/// Versioned pooled member lifecycle protocol (protocol version 1). Absent unless
+/// {@code transactionAwareness.pool.enabled} is set; the old rollout and cutover APIs are unaffected.
+/// Authentication reuses the existing administration token — no new credential is introduced.
 @Path("/gateway/v1/pools")
 @Produces(APPLICATION_JSON)
 @RolesAllowed("API")

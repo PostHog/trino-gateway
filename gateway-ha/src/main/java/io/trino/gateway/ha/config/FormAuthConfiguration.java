@@ -15,15 +15,18 @@ package io.trino.gateway.ha.config;
 
 import io.airlift.units.Duration;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class FormAuthConfiguration
 {
-    public static final Duration DEFAULT_TOKEN_EXPIRATION = Duration.valueOf("24h");
-
     private SelfSignKeyPairConfiguration selfSignKeyPair;
     private String ldapConfigPath;
-    private Duration tokenExpiration = DEFAULT_TOKEN_EXPIRATION;
+    // Absolute lifetime of a login session, counted from login; activity does not extend it
+    private Duration sessionTimeout = new Duration(30, MINUTES);
+    // Accept the form credentials in an Authorization: Basic header as well
+    private boolean basicAuthEnabled = true;
 
     public FormAuthConfiguration(SelfSignKeyPairConfiguration selfSignKeyPair, String ldapConfigPath)
     {
@@ -53,17 +56,38 @@ public class FormAuthConfiguration
         this.ldapConfigPath = ldapConfigPath;
     }
 
-    public Duration getTokenExpiration()
+    public Duration getSessionTimeout()
     {
-        return this.tokenExpiration;
+        return sessionTimeout;
     }
 
+    public void setSessionTimeout(Duration sessionTimeout)
+    {
+        // Bean validation does not run on this configuration, so check explicitly
+        requireNonNull(sessionTimeout, "sessionTimeout is null");
+        checkArgument(sessionTimeout.compareTo(new Duration(1, MINUTES)) >= 0, "sessionTimeout must be at least 1m");
+        this.sessionTimeout = sessionTimeout;
+    }
+
+    @Deprecated
+    public Duration getTokenExpiration()
+    {
+        return getSessionTimeout();
+    }
+
+    @Deprecated
     public void setTokenExpiration(Duration tokenExpiration)
     {
-        requireNonNull(tokenExpiration, "tokenExpiration is null");
-        if (tokenExpiration.toMillis() <= 0) {
-            throw new IllegalArgumentException("tokenExpiration must be positive");
-        }
-        this.tokenExpiration = tokenExpiration;
+        setSessionTimeout(tokenExpiration);
+    }
+
+    public boolean isBasicAuthEnabled()
+    {
+        return basicAuthEnabled;
+    }
+
+    public void setBasicAuthEnabled(boolean basicAuthEnabled)
+    {
+        this.basicAuthEnabled = basicAuthEnabled;
     }
 }

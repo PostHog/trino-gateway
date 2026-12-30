@@ -14,15 +14,16 @@
 package io.trino.gateway.ha.transaction;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import io.trino.gateway.ha.persistence.GatewayDatabase;
 import jakarta.annotation.Nullable;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 import org.jdbi.v3.core.statement.Query;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -58,38 +59,30 @@ import static io.trino.gateway.ha.transaction.PoolStore.PoolErrorCode.POOL_VALID
 import static io.trino.gateway.ha.transaction.PoolStore.PoolErrorCode.TENANT_IDENTITY_UNVERIFIED;
 import static java.util.Objects.requireNonNull;
 
-/**
- * Authoritative pooled member lifecycle, membership publication barrier and tenant admission record.
- * <p>
- * Every mutation, eligibility read and minimum-serving check takes the existing
- * {@code transaction_route} row for the pool first, then member rows, so lifecycle transitions and
- * query admission are serialized against each other on one pool-level boundary.
- */
+/// Authoritative pooled member lifecycle, membership publication barrier and tenant admission record.
+/// <p>
+/// Every mutation, eligibility read and minimum-serving check takes the existing
+/// {@code transaction_route} row for the pool first, then member rows, so lifecycle transitions and
+/// query admission are serialized against each other on one pool-level boundary.
 public final class PoolStore
 {
     public static final int PROTOCOL_VERSION = 1;
 
-    private static final ObjectMapper JSON = new ObjectMapper().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
+    private static final ObjectMapper JSON = JsonMapper.builder().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS).build();
     private static final int MAX_RESULT_BYTES = 65536;
 
-    /**
-     * Phases that occupy a live compute slot.
-     * <p>
-     * SUSPECT is included: a suspected coordinator is unproven, not absent. Its process may still be
-     * running and serving bound transactions, so a failed probe must not silently free a compute slot
-     * and let unbounded replacements be registered outside the repair budget. Only RETIRED and LOST
-     * (which requires a termination receipt for the exact incarnation) stop consuming a slot.
-     */
+    /// Phases that occupy a live compute slot.
+    /// <p>
+    /// SUSPECT is included: a suspected coordinator is unproven, not absent. Its process may still be
+    /// running and serving bound transactions, so a failed probe must not silently free a compute slot
+    /// and let unbounded replacements be registered outside the repair budget. Only RETIRED and LOST
+    /// (which requires a termination receipt for the exact incarnation) stop consuming a slot.
     private static final Set<String> LIVE_PHASES = Set.of("PREPARING", "ACTIVE", "DRAINING", "SEALED", "RETIRING", "SUSPECT");
-    /**
-     * Phases from which no transition back to ACTIVE is ever permitted.
-     */
+    /// Phases from which no transition back to ACTIVE is ever permitted.
     private static final Set<String> IRREVERSIBLE_PHASES = Set.of("RETIRING", "RETIRED");
-    /**
-     * The validation a candidate must actually have passed before it can serve tenant work. The
-     * Gateway does not perform these checks; it refuses to certify a member whose operator receipt
-     * does not claim all of them, so an arbitrary or empty check list cannot stand in for validation.
-     */
+    /// The validation a candidate must actually have passed before it can serve tenant work. The
+    /// Gateway does not perform these checks; it refuses to certify a member whose operator receipt
+    /// does not claim all of them, so an arbitrary or empty check list cannot stand in for validation.
     private static final Set<String> REQUIRED_CHECKS = Set.of("image", "workers", "catalog-revision", "auth-revision");
 
     private static final List<String> ALL_PHASES = List.of("PREPARING", "ACTIVE", "DRAINING", "SEALED", "RETIRING", "RETIRED", "SUSPECT", "LOST");
@@ -155,9 +148,7 @@ public final class PoolStore
         }
     }
 
-    /**
-     * Idempotent step identity carried by every mutation.
-     */
+    /// Idempotent step identity carried by every mutation.
     public record Guard(String operationId, String stepId, long controllerEpoch, String payloadHash, @Nullable String ownerIdentity)
     {
         public Guard(String operationId, String stepId, long controllerEpoch, String payloadHash)
@@ -175,11 +166,9 @@ public final class PoolStore
         }
     }
 
-    /**
-     * @param leadSurge number of lead slots: members of the canary revision that serve only canary
-     *         requests and sit outside {@code maxSurge} and every other main-pool count
-     * @param canaryRevision the extra build that leads run, or empty when the pool has no canary
-     */
+    /// @param leadSurge number of lead slots: members of the canary revision that serve only canary
+    ///         requests and sit outside {@code maxSurge} and every other main-pool count
+    /// @param canaryRevision the extra build that leads run, or empty when the pool has no canary
     public record PoolSpec(
             String apiMode,
             int minServing,
@@ -260,9 +249,7 @@ public final class PoolStore
         }
     }
 
-    /**
-     * Operator-performed candidate validation receipt. The Gateway records it; it does not perform these checks.
-     */
+    /// Operator-performed candidate validation receipt. The Gateway records it; it does not perform these checks.
     public record ValidationReceipt(
             String certificateHash,
             String configRevision,
@@ -382,12 +369,10 @@ public final class PoolStore
             @Nullable String principalRevision,
             int principalCount,
             @Nullable String principalsHash,
-            /**
-             * The published logins, echoed only by the read path. A write result is recorded as an
-             * idempotent step, so it must stay bounded no matter how many logins a tenant has; a
-             * publication response therefore carries {@code principalCount} and
-             * {@code principalsHash} instead and leaves this empty.
-             */
+            /// The published logins, echoed only by the read path. A write result is recorded as an
+            /// idempotent step, so it must stay bounded no matter how many logins a tenant has; a
+            /// publication response therefore carries {@code principalCount} and
+            /// {@code principalsHash} instead and leaves this empty.
             List<String> principals,
             boolean replayed)
     {
@@ -403,9 +388,7 @@ public final class PoolStore
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record OperationHistory(int protocolVersion, String operationId, List<OperationStep> steps) {}
 
-    /**
-     * A member in an advisory routing snapshot. Only ACTIVE candidates can admit new work.
-     */
+    /// A member in an advisory routing snapshot. Only ACTIVE candidates can admit new work.
     public record Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead, boolean active)
     {
         public Candidate(String backendName, UUID incarnation, String instanceId, String url, String configRevision, boolean lead)
@@ -418,10 +401,8 @@ public final class PoolStore
     // Pool configuration
     // ------------------------------------------------------------------------------------------------
 
-    /**
-     * Creates or updates the pool. The controller epoch is monotonic: it may be raised on takeover
-     * but never lowered. This is the only call that may raise the epoch.
-     */
+    /// Creates or updates the pool. The controller epoch is monotonic: it may be raised on takeover
+    /// but never lowered. This is the only call that may raise the epoch.
     public PoolState configurePool(String poolId, Guard guard, PoolSpec spec, boolean verifiedTenantIdentityAvailable)
     {
         validatePoolId(poolId);
@@ -485,9 +466,7 @@ public final class PoolStore
     // Member lifecycle
     // ------------------------------------------------------------------------------------------------
 
-    /**
-     * Registers an unroutable PREPARING member. Registration never produces an eligible ACTIVE member.
-     */
+    /// Registers an unroutable PREPARING member. Registration never produces an eligible ACTIVE member.
     public Member registerMember(String poolId, Guard guard, MemberRegistration registration)
     {
         validateInstanceId(registration.instanceId());
@@ -575,10 +554,8 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Certified activation: PREPARING to ACTIVE. Requires a validation receipt bound to the exact
-     * process identity, generation CAS, and a receipt satisfying any open publication barrier.
-     */
+    /// Certified activation: PREPARING to ACTIVE. Requires a validation receipt bound to the exact
+    /// process identity, generation CAS, and a receipt satisfying any open publication barrier.
     public Member admitMember(String poolId, String instanceId, Guard guard, long expectedGeneration, ValidationReceipt receipt, String observedNodeId, String observedCoordinatorId, int certificateFreshnessSeconds)
     {
         check(receipt != null, POOL_VALIDATION, "The validation receipt is required");
@@ -674,23 +651,21 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Drain, from {@code ACTIVE} (planned) or from {@code SUSPECT} (replacement of a member that never
-     * recovered).
-     * <p>
-     * A planned drain spends serving capacity, so it is refused when it would take the pool below its
-     * minimum serving floor. A lead holds no main-pool capacity, so the floor neither gates its drain nor
-     * counts it, and a superseded lead can always be drained at once. A suspect drain spends none — a suspected member was already excluded
-     * from the serving set and from new independent admissions — so the floor does not gate it and the
-     * active count is not decremented on its behalf. Refusing it against the floor would block exactly
-     * the cleanup a degraded pool needs.
-     * <p>
-     * Draining a suspect is not recovery and not a claim that its process ended: it keeps every pinned
-     * obligation, stays unroutable for new work, and can only move on to {@code SEALED} once those
-     * obligations are actually gone. There is no path back to {@code ACTIVE} from either phase — a
-     * replacement member registers and certifies itself instead. A member whose process is genuinely
-     * gone still needs the failure path, which records evidence for that exact incarnation.
-     */
+    /// Drain, from {@code ACTIVE} (planned) or from {@code SUSPECT} (replacement of a member that never
+    /// recovered).
+    /// <p>
+    /// A planned drain spends serving capacity, so it is refused when it would take the pool below its
+    /// minimum serving floor. A lead holds no main-pool capacity, so the floor neither gates its drain nor
+    /// counts it, and a superseded lead can always be drained at once. A suspect drain spends none — a suspected member was already excluded
+    /// from the serving set and from new independent admissions — so the floor does not gate it and the
+    /// active count is not decremented on its behalf. Refusing it against the floor would block exactly
+    /// the cleanup a degraded pool needs.
+    /// <p>
+    /// Draining a suspect is not recovery and not a claim that its process ended: it keeps every pinned
+    /// obligation, stays unroutable for new work, and can only move on to {@code SEALED} once those
+    /// obligations are actually gone. There is no path back to {@code ACTIVE} from either phase — a
+    /// replacement member registers and certifies itself instead. A member whose process is genuinely
+    /// gone still needs the failure path, which records evidence for that exact incarnation.
     public Member drainMember(String poolId, String instanceId, Guard guard, long expectedGeneration)
     {
         return inPool(poolId, guard, Member.class, false, (handle, pool) -> {
@@ -750,13 +725,11 @@ public final class PoolStore
         });
     }
 
-    /**
-     * The controller attests explicit absence of execution AND queued/cached results on this process.
-     * A metadata 410 or query timeout is not such evidence. The admission count fences requests that
-     * began and finished during that observation, including a late result-cache insertion. A query
-     * with a pending or uncertain request is never reconciled, but requests on other queries of the
-     * member do not prevent it.
-     */
+    /// The controller attests explicit absence of execution AND queued/cached results on this process.
+    /// A metadata 410 or query timeout is not such evidence. The admission count fences requests that
+    /// began and finished during that observation, including a late result-cache insertion. A query
+    /// with a pending or uncertain request is never reconciled, but requests on other queries of the
+    /// member do not prevent it.
     public ReconciliationResult reconcileQueries(
             String poolId,
             String instanceId,
@@ -808,11 +781,9 @@ public final class PoolStore
                 SELECT 1 FROM transaction_binding t WHERE t.transaction_id = a.transaction_id AND t.state = 'OPEN'))
             """;
 
-    /**
-     * Lists a draining member's admissions that are already older than {@code minimumAgeMillis}: the
-     * candidates a following idle observation of its coordinator may settle. Listing comes first so
-     * that eligibility is fixed before the observation (see {@link #reconcileAbandonedAdmissions}).
-     */
+    /// Lists a draining member's admissions that are already older than {@code minimumAgeMillis}: the
+    /// candidates a following idle observation of its coordinator may settle. Listing comes first so
+    /// that eligibility is fixed before the observation (see {@link #reconcileAbandonedAdmissions}).
     public List<UUID> abandonedAdmissionCandidates(String poolId, String instanceId, long minimumAgeMillis)
     {
         validatePoolId(poolId);
@@ -829,24 +800,22 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Settles a draining member's admissions that can no longer carry work, so that a request whose
-     * router process stopped, or whose failure could not be recorded, does not block the drain forever.
-     *
-     * <p>Such an admission has no recorded outcome and may have no query identity: a statement
-     * submission learns one only from its response. The superseded proof and query reconciliation
-     * cannot reach it, so without this it remains an obligation for as long as the member exists.
-     *
-     * <p>The controller lists candidates with {@link #abandonedAdmissionCandidates}, then observes that
-     * the member's coordinator process, which the caller verifies independently, holds no query work at
-     * all: nothing submitted, queued, running or finishing, and no results waiting to be fetched. Only
-     * listed admissions are settled. Each was already older than {@code minimumAgeMillis}, which must
-     * exceed any request's lifetime, when it was listed and so before the observation: it cannot have
-     * been in flight at the observation, and cannot start work after it. An admission that becomes old
-     * enough only later is not settled by this receipt, however late the receipt is retried. Each is
-     * rechecked here, so one settled or bound to an open transaction meanwhile is left alone. A member
-     * that leaves DRAINING can admit statements again, so only DRAINING qualifies.
-     */
+    /// Settles a draining member's admissions that can no longer carry work, so that a request whose
+    /// router process stopped, or whose failure could not be recorded, does not block the drain forever.
+    ///
+    /// <p>Such an admission has no recorded outcome and may have no query identity: a statement
+    /// submission learns one only from its response. The superseded proof and query reconciliation
+    /// cannot reach it, so without this it remains an obligation for as long as the member exists.
+    ///
+    /// <p>The controller lists candidates with {@link #abandonedAdmissionCandidates}, then observes that
+    /// the member's coordinator process, which the caller verifies independently, holds no query work at
+    /// all: nothing submitted, queued, running or finishing, and no results waiting to be fetched. Only
+    /// listed admissions are settled. Each was already older than {@code minimumAgeMillis}, which must
+    /// exceed any request's lifetime, when it was listed and so before the observation: it cannot have
+    /// been in flight at the observation, and cannot start work after it. An admission that becomes old
+    /// enough only later is not settled by this receipt, however late the receipt is retried. Each is
+    /// rechecked here, so one settled or bound to an open transaction meanwhile is left alone. A member
+    /// that leaves DRAINING can admit statements again, so only DRAINING qualifies.
     public ReconciliationResult reconcileAbandonedAdmissions(
             String poolId,
             String instanceId,
@@ -881,9 +850,7 @@ public final class PoolStore
         });
     }
 
-    /**
-     * DRAINING to SEALED, only with zero remaining obligations.
-     */
+    /// DRAINING to SEALED, only with zero remaining obligations.
     public Member sealMember(String poolId, String instanceId, Guard guard, long expectedGeneration)
     {
         return inPool(poolId, guard, Member.class, (handle, pool) -> {
@@ -913,9 +880,7 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Suspected failure. Blocks new independent admissions and authorizes nothing destructive.
-     */
+    /// Suspected failure. Blocks new independent admissions and authorizes nothing destructive.
     public Member suspectMember(String poolId, String instanceId, Guard guard, long expectedGeneration, String reason)
     {
         check(reason != null && !reason.isBlank() && reason.length() <= 256, POOL_VALIDATION, "reason is required");
@@ -933,10 +898,8 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Records an irreversible failure receipt for the exact process incarnation after authoritative
-     * evidence that it terminated. Obligations are preserved, never reported as a successful drain.
-     */
+    /// Records an irreversible failure receipt for the exact process incarnation after authoritative
+    /// evidence that it terminated. Obligations are preserved, never reported as a successful drain.
     public Member lostMember(String poolId, String instanceId, Guard guard, long expectedGeneration, String evidence, @Nullable Termination termination, boolean destructiveAuthorization, @Nullable String reason)
     {
         check(List.of("PROCESS_TERMINATED", "DESTRUCTIVE_OVERRIDE").contains(evidence), POOL_EVIDENCE_REQUIRED, "Unknown loss evidence");
@@ -993,10 +956,8 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Irreversible retirement claim for one exact incarnation. Accepts a sealed member, a lost member
-     * with a failure receipt, or a preparing candidate proven never to have admitted work.
-     */
+    /// Irreversible retirement claim for one exact incarnation. Accepts a sealed member, a lost member
+    /// with a failure receipt, or a preparing candidate proven never to have admitted work.
     public Member retireMember(String poolId, String instanceId, Guard guard, long expectedGeneration)
     {
         return inPool(poolId, guard, Member.class, (handle, pool) -> {
@@ -1025,9 +986,7 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Completes retirement once the operator asserts the recorded resources are absent.
-     */
+    /// Completes retirement once the operator asserts the recorded resources are absent.
     public Member retiredMember(String poolId, String instanceId, Guard guard, long expectedGeneration, boolean resourcesAbsent)
     {
         check(resourcesAbsent, POOL_EVIDENCE_REQUIRED, "Retirement completes only with an explicit resource-absence assertion");
@@ -1085,9 +1044,7 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Records one member's application-loaded acknowledgement, bound to its exact process identity.
-     */
+    /// Records one member's application-loaded acknowledgement, bound to its exact process identity.
     public Publication recordPublicationReceipt(String poolId, String publicationId, Guard guard, String instanceId, String podUid, String bootId, String appliedRevision, String authFingerprint)
     {
         validateInstanceId(instanceId);
@@ -1110,11 +1067,9 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Atomically opens the tenant admission gate against the collected receipts. One transaction under
-     * the pool lock verifies the membership generation, receipt coverage of every active member and the
-     * minimum serving count.
-     */
+    /// Atomically opens the tenant admission gate against the collected receipts. One transaction under
+    /// the pool lock verifies the membership generation, receipt coverage of every active member and the
+    /// minimum serving count.
     public Publication commitPublication(String poolId, String publicationId, Guard guard, long expectedMembershipGeneration)
     {
         return inPool(poolId, guard, Publication.class, (handle, pool) -> {
@@ -1160,15 +1115,13 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Publishes a tenant's authoritative principal set.
-     * <p>
-     * The restriction keys on the exact principal the coordinator authenticates. A tenant's logins are
-     * one flat namespace produced by the controller's own projection, including a root login that
-     * carries no separator, and they are not a function of the tenant identifier, so the Gateway must
-     * be told them rather than deriving them. The set is replaced whole under the pool lock, and a
-     * principal already bound to another tenant is a conflict rather than an ambiguous admission.
-     */
+    /// Publishes a tenant's authoritative principal set.
+    /// <p>
+    /// The restriction keys on the exact principal the coordinator authenticates. A tenant's logins are
+    /// one flat namespace produced by the controller's own projection, including a root login that
+    /// carries no separator, and they are not a function of the tenant identifier, so the Gateway must
+    /// be told them rather than deriving them. The set is replaced whole under the pool lock, and a
+    /// principal already bound to another tenant is a conflict rather than an ambiguous admission.
     public TenantAdmission publishTenantPrincipals(String poolId, String tenant, Guard guard, String revision, List<String> principals)
     {
         validateTenant(tenant);
@@ -1256,11 +1209,9 @@ public final class PoolStore
         });
     }
 
-    /**
-     * Returns the recorded result of an already committed member step, so a caller can resolve a lost
-     * response without external probing. A step recorded under the same identity with a different
-     * intent is still a conflict.
-     */
+    /// Returns the recorded result of an already committed member step, so a caller can resolve a lost
+    /// response without external probing. A step recorded under the same identity with a different
+    /// intent is still a conflict.
     public Optional<Member> replayedMember(String poolId, Guard guard)
     {
         return jdbi.inReadTransaction(handle -> {
@@ -1347,15 +1298,13 @@ public final class PoolStore
         return new OperationHistory(PROTOCOL_VERSION, operationId, steps);
     }
 
-    /**
-     * Whether this routing group is pooled, and if so its ACTIVE members, read in one round trip.
-     * <p>
-     * One statement answers both questions so the request path does not pay two reads to discover
-     * that a routing group is legacy. The result is a snapshot and is treated as advisory: the
-     * admission itself re-validates the pool mode and the member's phase under the pool's share lock,
-     * so a mode or phase change that races this read cannot admit work to an ineligible member. No
-     * cross-replica cache is introduced, and no result is reused across requests.
-     */
+    /// Whether this routing group is pooled, and if so its ACTIVE members, read in one round trip.
+    /// <p>
+    /// One statement answers both questions so the request path does not pay two reads to discover
+    /// that a routing group is legacy. The result is a snapshot and is treated as advisory: the
+    /// admission itself re-validates the pool mode and the member's phase under the pool's share lock,
+    /// so a mode or phase change that races this read cannot admit work to an ineligible member. No
+    /// cross-replica cache is introduced, and no result is reused across requests.
     public PoolRouting routing(String poolId)
     {
         return routing(poolId, false, null);
@@ -1432,10 +1381,8 @@ public final class PoolStore
         });
     }
 
-    /**
-     * An advisory routing snapshot with the pool mode, candidates, and canary revision. Affinity
-     * snapshots also include draining and suspect members to identify unavailable homes in metrics.
-     */
+    /// An advisory routing snapshot with the pool mode, candidates, and canary revision. Affinity
+    /// snapshots also include draining and suspect members to identify unavailable homes in metrics.
     public record PoolRouting(
             boolean pooled,
             List<Candidate> candidates,
@@ -1449,43 +1396,33 @@ public final class PoolStore
             this(pooled, candidates, canaryRevision, false, null, false);
         }
 
-        /**
-         * The same snapshot with only the members that run this revision, leads included.
-         */
+        /// The same snapshot with only the members that run this revision, leads included.
         public PoolRouting onRevision(String revision)
         {
             return new PoolRouting(pooled, candidates.stream().filter(candidate -> candidate.configRevision().equals(revision)).toList(), canaryRevision, tenantAdmissionEnabled, tenant, ambiguousTenant);
         }
 
-        /**
-         * The same snapshot without leads, which serve only canary requests.
-         */
+        /// The same snapshot without leads, which serve only canary requests.
         public PoolRouting withoutLeads()
         {
             return new PoolRouting(pooled, candidates.stream().filter(candidate -> !candidate.lead()).toList(), canaryRevision, tenantAdmissionEnabled, tenant, ambiguousTenant);
         }
     }
 
-    /**
-     * Candidates that are ACTIVE in the authoritative store. Cached health may only order these, and
-     * the admission itself re-validates the phase under the pool's share lock.
-     */
+    /// Candidates that are ACTIVE in the authoritative store. Cached health may only order these, and
+    /// the admission itself re-validates the phase under the pool's share lock.
     public List<Candidate> eligibleCandidates(String poolId)
     {
         return routing(poolId).candidates();
     }
 
-    /**
-     * True when this routing group is a pool operating under the versioned member-lifecycle protocol.
-     */
+    /// True when this routing group is a pool operating under the versioned member-lifecycle protocol.
     public boolean isPooled(String poolId)
     {
         return routing(poolId).pooled();
     }
 
-    /**
-     * Backend names whose pooled member has left service for good and must not be monitored any more.
-     */
+    /// Backend names whose pooled member has left service for good and must not be monitored any more.
     public List<String> unmonitoredBackendNames()
     {
         return jdbi.withHandle(handle -> handle.createQuery(
@@ -1504,10 +1441,8 @@ public final class PoolStore
         T apply(Handle handle, Row pool);
     }
 
-    /**
-     * Runs one idempotent step inside a single transaction: pool row lock, epoch fence, replay
-     * resolution, the effect itself, and the durable step receipt.
-     */
+    /// Runs one idempotent step inside a single transaction: pool row lock, epoch fence, replay
+    /// resolution, the effect itself, and the durable step receipt.
     private <T> T inPool(String poolId, Guard guard, Class<T> resultType, PoolAction<T> action)
     {
         return inPool(poolId, guard, resultType, true, action);
@@ -1545,13 +1480,11 @@ public final class PoolStore
         return recordedStep(handle, poolId, guard, false);
     }
 
-    /**
-     * @param authorityMustMatch for a step whose purpose is to hold or take authority. Such a step only
-     *         resolves to its recorded result for the same authority that recorded it: replaying it to
-     *         a different epoch would report an authority the caller never acquired. Ordinary effects
-     *         resolve regardless of the presented epoch, which is what lets the next leader resume
-     *         work its predecessor already committed.
-     */
+    /// @param authorityMustMatch for a step whose purpose is to hold or take authority. Such a step only
+    ///         resolves to its recorded result for the same authority that recorded it: replaying it to
+    ///         a different epoch would report an authority the caller never acquired. Ordinary effects
+    ///         resolve regardless of the presented epoch, which is what lets the next leader resume
+    ///         work its predecessor already committed.
     private Optional<JsonNode> recordedStep(Handle handle, String poolId, Guard guard, boolean authorityMustMatch)
     {
         record Recorded(String payloadHash, long epoch, String result) {}
@@ -1626,10 +1559,8 @@ public final class PoolStore
         check(member.generation == expectedGeneration, POOL_STALE_GENERATION, "The member generation changed");
     }
 
-    /**
-     * Counts the members of the main pool. Leads are outside every serving, surge and repair count, so
-     * an active lead can never hide a capacity deficit or spend the surge budget.
-     */
+    /// Counts the members of the main pool. Leads are outside every serving, surge and repair count, so
+    /// an active lead can never hide a capacity deficit or spend the surge budget.
     private static long countMainMembers(Handle handle, String poolId, Set<String> phases)
     {
         return handle.createQuery("SELECT count(*) FROM transaction_backend WHERE pool_id = :pool AND NOT lead AND state = ANY(:phases)")
@@ -1642,20 +1573,18 @@ public final class PoolStore
                 .bind("pool", poolId).bindArray("phases", String.class, LIVE_PHASES.toArray(String[]::new)).mapTo(Long.class).one();
     }
 
-    /**
-     * Counts the repairs still in progress, which is what the repair budget charges.
-     * <p>
-     * {@code repair} records that a member was registered as a repair and is never cleared. A live
-     * repair is in progress while it is still PREPARING, or while the member it replaces still
-     * occupies a live slot. Once the repair serves and its target has left the live phases, the slot
-     * the repair borrowed has been handed back and the repair is an ordinary member: it counts toward
-     * the surge budget like any other. A repair whose target is unnamed or unknown stays charged, so
-     * a record that cannot prove its repair finished keeps blocking. The controller applies the same
-     * rule, and it may only ever be stricter than this one: the Gateway never charges a repair the
-     * controller considers finished.
-     * <p>
-     * A lead is never a repair and a repair never targets a lead, so no lead enters this count.
-     */
+    /// Counts the repairs still in progress, which is what the repair budget charges.
+    /// <p>
+    /// {@code repair} records that a member was registered as a repair and is never cleared. A live
+    /// repair is in progress while it is still PREPARING, or while the member it replaces still
+    /// occupies a live slot. Once the repair serves and its target has left the live phases, the slot
+    /// the repair borrowed has been handed back and the repair is an ordinary member: it counts toward
+    /// the surge budget like any other. A repair whose target is unnamed or unknown stays charged, so
+    /// a record that cannot prove its repair finished keeps blocking. The controller applies the same
+    /// rule, and it may only ever be stricter than this one: the Gateway never charges a repair the
+    /// controller considers finished.
+    /// <p>
+    /// A lead is never a repair and a repair never targets a lead, so no lead enters this count.
     private static long countRepair(Handle handle, String poolId)
     {
         return handle.createQuery(
@@ -1901,10 +1830,8 @@ public final class PoolStore
                 false);
     }
 
-    /**
-     * @param includePrincipals only for a read. A result that is recorded as an idempotent step must
-     *         not grow with a tenant's login count, so a write echoes the count and digest instead.
-     */
+    /// @param includePrincipals only for a read. A result that is recorded as an idempotent step must
+    ///         not grow with a tenant's login count, so a write echoes the count and digest instead.
     private static TenantAdmission tenantAdmission(Handle handle, String poolId, String tenant, boolean replayed, boolean includePrincipals)
     {
         record Summary(String revision, int count, String hash) {}
@@ -1948,9 +1875,7 @@ public final class PoolStore
                         PROTOCOL_VERSION, poolId, tenant, "PENDING", null, null, revision, principalCount, principalsHash, principals, replayed));
     }
 
-    /**
-     * A narrow projection of the rows this store reads, so every query maps through one place.
-     */
+    /// A narrow projection of the rows this store reads, so every query maps through one place.
     private record Row(
             String poolId,
             long epoch,
@@ -2250,7 +2175,7 @@ public final class PoolStore
         try {
             return JSON.writeValueAsString(value);
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new PoolException(POOL_VALIDATION, "The pool document cannot be encoded");
         }
     }
@@ -2260,7 +2185,7 @@ public final class PoolStore
         try {
             return JSON.readTree(value);
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new PoolException(POOL_VALIDATION, "A stored pool document is invalid");
         }
     }
@@ -2279,14 +2204,12 @@ public final class PoolStore
             T value = JSON.treeToValue(document, type);
             return replayed ? markReplayed(value) : value;
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new PoolException(POOL_VALIDATION, "A recorded step result is invalid");
         }
     }
 
-    /**
-     * Recorded results are returned verbatim, flagged so a caller can tell a replay from a fresh effect.
-     */
+    /// Recorded results are returned verbatim, flagged so a caller can tell a replay from a fresh effect.
     @SuppressWarnings("unchecked")
     private static <T> T markReplayed(T value)
     {

@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.resource;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.Injector;
 import com.sun.net.httpserver.HttpServer;
 import io.airlift.bootstrap.Bootstrap;
@@ -43,6 +41,8 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.testcontainers.containers.JdbcDatabaseContainer;
 import org.weakref.jmx.guice.MBeanModule;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
@@ -65,14 +65,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-/**
- * The pooled lifecycle protocol over real HTTP, against a real PostgreSQL database and a real
- * coordinator identity endpoint.
- * <p>
- * This is the wire contract the operator's client is written against: exact paths, status codes,
- * error headers, JSON field names and replay behaviour. It exercises the whole production module
- * graph, not the service classes in isolation.
- */
+/// The pooled lifecycle protocol over real HTTP, against a real PostgreSQL database and a real
+/// coordinator identity endpoint.
+/// <p>
+/// This is the wire contract the operator's client is written against: exact paths, status codes,
+/// error headers, JSON field names and replay behaviour. It exercises the whole production module
+/// graph, not the service classes in isolation.
 @TestInstance(PER_CLASS)
 @Execution(SAME_THREAD)
 @Isolated
@@ -615,9 +613,7 @@ class TestPoolResourceHttp
 
     private static List<String> fieldNames(JsonNode node)
     {
-        List<String> names = new java.util.ArrayList<>();
-        node.fieldNames().forEachRemaining(names::add);
-        return List.copyOf(names);
+        return List.copyOf(node.propertyNames());
     }
 
     private HttpResponse<String> get(String path)

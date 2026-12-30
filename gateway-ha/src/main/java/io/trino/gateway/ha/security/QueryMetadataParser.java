@@ -17,6 +17,7 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.RequestAnalyzerConfig;
+import io.trino.gateway.ha.router.OAuth2RoutingUtils;
 import io.trino.gateway.ha.router.PathFilter;
 import io.trino.gateway.ha.router.TrinoQueryProperties;
 import io.trino.gateway.ha.security.util.GatewayFilterPriorities;
@@ -32,11 +33,8 @@ import static io.trino.gateway.ha.handler.HttpUtils.TRINO_QUERY_PROPERTIES;
 import static io.trino.gateway.ha.handler.QueryTextRedaction.REDACTED_STATEMENT;
 import static io.trino.gateway.ha.handler.QueryTextRedaction.mayDefineCatalogProperties;
 
-/**
- *
- * This filter parses the query statement and stores the TrinoQueryProperties object
- * as a property to be accessed in the later processing
- */
+/// This filter parses the query statement and stores the TrinoQueryProperties object
+/// as a property to be accessed in the later processing
 @PreMatching
 @Priority(GatewayFilterPriorities.PRE_AUTHORIZATION)
 public class QueryMetadataParser
@@ -68,7 +66,7 @@ public class QueryMetadataParser
             return;
         }
 
-        log.debug("Processing query metadata for path: %s", path);
+        log.debug("Processing query metadata for path: %s", OAuth2RoutingUtils.redactForLog(path, null));
         // Buffer the entity (aka body of the request) for future reads during request processing
         ContainerRequest jerseyRequest = (ContainerRequest) requestContext;
         jerseyRequest.bufferEntity();

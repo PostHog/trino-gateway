@@ -26,29 +26,27 @@ import java.util.regex.Pattern;
 import static io.trino.gateway.ha.transaction.TransactionIdentity.error;
 import static io.trino.gateway.ha.transaction.TransactionIdentity.singleHeader;
 
-/**
- * Derives the single principal a request will be authenticated as, for the deny-only pooled
- * admission restriction. The tenant that principal belongs to is looked up in the
- * controller-published mapping; it is never inferred from the shape of a name.
- * <p>
- * This is deliberately <em>not</em> authentication. The coordinator verifies the forwarded Basic
- * credential itself on every statement, and its authorization policy refuses impersonation, so a
- * claimed name can never become an authenticated principal here. The restriction only refuses to
- * dispatch work whose tenant is not admitted yet; absence of a claim grants nothing.
- * <p>
- * Parsing mirrors the coordinator byte for byte, because a restriction keyed on a different string
- * than the one the coordinator authenticates would be either bypassable or needlessly blocking:
- * <ul>
- *   <li>the credential is decoded as ISO-8859-1, not UTF-8;</li>
- *   <li>the scheme is matched as an exact case-insensitive {@code "Basic "} prefix;</li>
- *   <li>the decoded value is split on its first colon and an empty user is refused;</li>
- *   <li>a duplicate or empty identity header is refused rather than silently coalesced;</li>
- *   <li>host qualification is recomputed from the same inputs and produces <em>one</em> name. The
- *       coordinator qualifies before it authenticates and checks only the qualified name, with no
- *       fallback to the name as typed, so treating both as alternatives would let a request whose
- *       qualified principal is unmapped pass on an unrelated bare mapping.</li>
- * </ul>
- */
+/// Derives the single principal a request will be authenticated as, for the deny-only pooled
+/// admission restriction. The tenant that principal belongs to is looked up in the
+/// controller-published mapping; it is never inferred from the shape of a name.
+/// <p>
+/// This is deliberately <em>not</em> authentication. The coordinator verifies the forwarded Basic
+/// credential itself on every statement, and its authorization policy refuses impersonation, so a
+/// claimed name can never become an authenticated principal here. The restriction only refuses to
+/// dispatch work whose tenant is not admitted yet; absence of a claim grants nothing.
+/// <p>
+/// Parsing mirrors the coordinator byte for byte, because a restriction keyed on a different string
+/// than the one the coordinator authenticates would be either bypassable or needlessly blocking:
+/// <ul>
+/// <li>the credential is decoded as ISO-8859-1, not UTF-8;</li>
+/// <li>the scheme is matched as an exact case-insensitive {@code "Basic "} prefix;</li>
+/// <li>the decoded value is split on its first colon and an empty user is refused;</li>
+/// <li>a duplicate or empty identity header is refused rather than silently coalesced;</li>
+/// <li>host qualification is recomputed from the same inputs and produces <em>one</em> name. The
+/// coordinator qualifies before it authenticates and checks only the qualified name, with no
+/// fallback to the name as typed, so treating both as alternatives would let a request whose
+/// qualified principal is unmapped pass on an unrelated bare mapping.</li>
+/// </ul>
 public final class TenantPrincipals
 {
     private TenantPrincipals() {}
@@ -64,31 +62,27 @@ public final class TenantPrincipals
         return Optional.empty();
     }
 
-    /**
-     * Returns the one name this request will be authenticated as: the credential's user qualified by
-     * the routed host when qualification applies, and the user exactly as presented when it does not.
-     * Empty when the request presents no Basic credential.
-     * <p>
-     * A request-supplied user header is deliberately never consulted — it is not evidence of
-     * authentication, and user selection and impersonation stay enforced by the coordinator and its
-     * policy. The returned name is only a lookup key; its tenant comes from the published mapping.
-     *
-     * @param hostQualificationDomains domains under which the coordinator qualifies a user with the
-     *         routed host's single leading label, exactly as its password authenticator does before
-     *         verifying the credential.
-     * @param excludedHostLabels labels under those domains that name something operational rather
-     *         than a tenant, matching the coordinator's own exclusions.
-     */
+    /// Returns the one name this request will be authenticated as: the credential's user qualified by
+    /// the routed host when qualification applies, and the user exactly as presented when it does not.
+    /// Empty when the request presents no Basic credential.
+    /// <p>
+    /// A request-supplied user header is deliberately never consulted — it is not evidence of
+    /// authentication, and user selection and impersonation stay enforced by the coordinator and its
+    /// policy. The returned name is only a lookup key; its tenant comes from the published mapping.
+    ///
+    /// @param hostQualificationDomains domains under which the coordinator qualifies a user with the
+    ///         routed host's single leading label, exactly as its password authenticator does before
+    ///         verifying the credential.
+    /// @param excludedHostLabels labels under those domains that name something operational rather
+    ///         than a tenant, matching the coordinator's own exclusions.
     public static Optional<String> authenticatedPrincipal(HttpServletRequest request, List<String> hostQualificationDomains, Set<String> excludedHostLabels)
     {
         return basicUser(request).map(user -> qualify(user, request, hostQualificationDomains, excludedHostLabels).orElse(user));
     }
 
-    /**
-     * Recomputes the coordinator's host qualification: a routed host of exactly one permitted label
-     * under a configured domain qualifies the user as {@code <label>.<user>}. Anything else leaves
-     * the user unchanged, so the bare credential remains the only candidate.
-     */
+    /// Recomputes the coordinator's host qualification: a routed host of exactly one permitted label
+    /// under a configured domain qualifies the user as {@code <label>.<user>}. Anything else leaves
+    /// the user unchanged, so the bare credential remains the only candidate.
     public static Optional<String> qualify(String user, HttpServletRequest request, List<String> hostQualificationDomains, Set<String> excludedHostLabels)
     {
         if (hostQualificationDomains == null || hostQualificationDomains.isEmpty()) {
@@ -98,11 +92,9 @@ public final class TenantPrincipals
                 .map(label -> label + "." + user);
     }
 
-    /**
-     * Whether the routed host is exactly one DNS label under one of the domains. {@code acme.canary.example.test}
-     * is under {@code canary.example.test}; the domain itself and a name with more labels are not. Port, case
-     * and a root-zone trailing dot are normalized as for host qualification.
-     */
+    /// Whether the routed host is exactly one DNS label under one of the domains. {@code acme.canary.example.test}
+    /// is under {@code canary.example.test}; the domain itself and a name with more labels are not. Port, case
+    /// and a root-zone trailing dot are normalized as for host qualification.
     public static boolean isSingleLabelUnder(HttpServletRequest request, List<String> domains)
     {
         return requestHost(request).flatMap(host -> tenantLabel(host, domains, Set.of())).isPresent();
@@ -135,15 +127,13 @@ public final class TenantPrincipals
         return value.endsWith(".") ? value.substring(0, value.length() - 1) : value;
     }
 
-    /**
-     * The externally routed host of this request.
-     * <p>
-     * Client-supplied {@code Forwarded} and {@code X-Forwarded-*} headers are never consulted: the
-     * coordinator may honour them, so trusting them here would let a caller present one host to the
-     * restriction and a different one to the authenticator. The pooled path strips those headers
-     * before forwarding, and the host actually routed by the trusted proxy path is preserved rather
-     * than replaced by an internal Service name.
-     */
+    /// The externally routed host of this request.
+    /// <p>
+    /// Client-supplied {@code Forwarded} and {@code X-Forwarded-*} headers are never consulted: the
+    /// coordinator may honour them, so trusting them here would let a caller present one host to the
+    /// restriction and a different one to the authenticator. The pooled path strips those headers
+    /// before forwarding, and the host actually routed by the trusted proxy path is preserved rather
+    /// than replaced by an internal Service name.
     public static Optional<String> requestHost(HttpServletRequest request)
     {
         String host = singleHeader(request, "Host").orElseGet(request::getServerName);
@@ -165,9 +155,7 @@ public final class TenantPrincipals
         return stripped.isBlank() ? Optional.empty() : Optional.of(stripped.toLowerCase(Locale.ENGLISH));
     }
 
-    /**
-     * Headers a caller must not be able to use to change the host the coordinator qualifies with.
-     */
+    /// Headers a caller must not be able to use to change the host the coordinator qualifies with.
     public static boolean isForwardedHeader(String name)
     {
         return name != null && (name.equalsIgnoreCase("Forwarded") || name.regionMatches(true, 0, "X-Forwarded-", 0, 12));

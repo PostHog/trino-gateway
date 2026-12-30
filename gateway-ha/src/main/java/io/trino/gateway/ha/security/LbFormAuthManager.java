@@ -16,6 +16,7 @@ package io.trino.gateway.ha.security;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.exceptions.JWTCreationException;
+import com.auth0.jwt.exceptions.JWTDecodeException;
 import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import io.airlift.log.Logger;
@@ -41,18 +42,17 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class LbFormAuthManager
 {
     private static final Logger log = Logger.get(LbFormAuthManager.class);
-    /**
-     * Cookie key to pass the token.
-     */
+    /// Cookie key to pass the token.
     private final LbKeyProvider lbKeyProvider;
     private final Map<String, UserConfiguration> presetUsers;
     private final Map<String, String> pagePermissions;
     private final LbLdapClient lbLdapClient;
-    private final long tokenExpirationMillis;
+    private final Duration sessionTimeout;
     private final Clock clock;
 
     public LbFormAuthManager(
@@ -75,20 +75,17 @@ public class LbFormAuthManager
                 .collect(toImmutableMap(entry -> entry.getKey().toUpperCase(ENGLISH), Map.Entry::getValue));
         this.clock = requireNonNull(clock, "clock is null");
 
-        Duration configuredExpiration = configuration != null && configuration.getTokenExpiration() != null
-                ? configuration.getTokenExpiration()
-                : FormAuthConfiguration.DEFAULT_TOKEN_EXPIRATION;
-        if (configuredExpiration.toMillis() <= 0) {
-            throw new IllegalArgumentException("tokenExpiration must be positive");
-        }
-        this.tokenExpirationMillis = configuredExpiration.toMillis();
-
         if (configuration != null) {
             this.lbKeyProvider = new LbKeyProvider(configuration
                     .getSelfSignKeyPair());
+            this.sessionTimeout = configuration.getSessionTimeout();
         }
         else {
             this.lbKeyProvider = null;
+            this.sessionTimeout = new Duration(30, MINUTES);
+        }
+        if (sessionTimeout.toMillis() <= 0) {
+            throw new IllegalArgumentException("sessionTimeout must be positive");
         }
 
         if (configuration != null && configuration.getLdapConfigPath() != null) {
@@ -104,14 +101,15 @@ public class LbFormAuthManager
         return "sub";
     }
 
-    /**
-     * Login API
-     *
-     * @param loginForm {@link RestLoginRequest}
-     * @return token
-     */
+    /// Login API
+    ///
+    /// @param loginForm [RestLoginRequest]
+    /// @return token
     public Result<?> processRESTLogin(RestLoginRequest loginForm)
     {
+        if (loginForm == null || loginForm.username() == null || loginForm.password() == null) {
+            return Result.fail("Authentication failed.");
+        }
         if (authenticate(new BasicCredentials(loginForm.username(), loginForm.password()))) {
             String token = getSelfSignedToken(loginForm.username());
             return Result.ok(Map.of("token", token));
@@ -119,22 +117,29 @@ public class LbFormAuthManager
         return Result.fail("Authentication failed.");
     }
 
-    /**
-     * Verifies if the id token is valid. If valid, it returns a map with the claims,
-     * else an empty optional. idToken docs: https://www.oauth
-     * .com/oauth2-servers/openid-connect/id-tokens/
-     *
-     * @param idToken the access token provided back by the authorization server.
-     * @return a map with the token claims
-     */
+    /// Verifies if the id token is valid. If valid, it returns a map with the claims,
+    /// else an empty optional. idToken docs: https://www.oauth
+    /// .com/oauth2-servers/openid-connect/id-tokens/
+    ///
+    /// @param idToken the access token provided back by the authorization server.
+    /// @return a map with the token claims
     public Optional<Map<String, Claim>> getClaimsFromIdToken(String idToken)
     {
         try {
             DecodedJWT jwt = JWT.decode(idToken);
 
             if (LbTokenUtil.validateToken(idToken, lbKeyProvider.publicKey(), SessionCookie.SELF_ISSUER_ID, Optional.empty(), true)) {
+                // Reject tokens issued before expiration was added; the verifier only checks exp when present
+                if (jwt.getExpiresAt() == null) {
+                    log.debug("Token has no expiration");
+                    return Optional.empty();
+                }
                 return Optional.of(jwt.getClaims());
             }
+        }
+        catch (JWTDecodeException exc) {
+            // A malformed token is an authentication failure, not an error of Trino Gateway
+            log.debug("Could not decode token: %s", exc.getMessage());
         }
         catch (Exception exc) {
             log.error(exc, "Could not validate token or get claims from it.");
@@ -150,15 +155,16 @@ public class LbFormAuthManager
             Algorithm algorithm = lbKeyProvider.signingAlgorithm();
 
             Map<String, Object> headers = Map.of("alg", lbKeyProvider.jwtAlgorithmName());
+
             Instant now = clock.instant();
-            Instant expiresAt = now.plusMillis(tokenExpirationMillis);
+            Instant expiration = now.plusMillis(sessionTimeout.toMillis());
 
             token = JWT.create()
                     .withHeader(headers)
                     .withIssuer(SessionCookie.SELF_ISSUER_ID)
                     .withSubject(username)
                     .withIssuedAt(Date.from(now))
-                    .withExpiresAt(Date.from(expiresAt))
+                    .withExpiresAt(Date.from(expiration))
                     .sign(algorithm);
         }
         catch (JWTCreationException exception) {
@@ -184,9 +190,12 @@ public class LbFormAuthManager
                 constantTimeEquals("", credentials.password());
                 return false;
             }
-            return constantTimeEquals(user.password(), credentials.password());
+            if (constantTimeEquals(user.password(), credentials.password())) {
+                return true;
+            }
         }
 
+        log.debug("Authentication failed for user [%s]", credentials.username());
         return false;
     }
 

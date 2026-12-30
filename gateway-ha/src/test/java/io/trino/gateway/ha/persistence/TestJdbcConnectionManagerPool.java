@@ -16,18 +16,19 @@ package io.trino.gateway.ha.persistence;
 import io.trino.gateway.ha.config.DataStoreConfiguration;
 import io.trino.gateway.ha.config.DatabaseCacheConfiguration;
 import io.trino.gateway.ha.config.RoutingConfiguration;
+import io.trino.gateway.ha.config.WriteBufferConfiguration;
 import io.trino.gateway.ha.router.HaGatewayManager;
 import io.trino.gateway.ha.router.HaQueryHistoryManager;
 import io.trino.gateway.ha.router.QueryHistoryManager;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.util.ArrayList;
@@ -45,22 +46,12 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestJdbcConnectionManagerPool
 {
-    private final PostgreSQLContainer container = createPostgreSqlContainer();
-
-    @BeforeAll
-    void setUp()
-    {
-        container.start();
-    }
-
-    @AfterAll
-    void tearDown()
-    {
-        container.stop();
-    }
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     @Test
     void testJdbiReusesPoolAndBlocksWhenExceedingMaxPoolSize()
@@ -115,7 +106,7 @@ final class TestJdbcConnectionManagerPool
                 )
                 """));
 
-        QueryHistoryManager queryHistoryManager = new HaQueryHistoryManager(connectionManager.getJdbi(), configuration);
+        QueryHistoryManager queryHistoryManager = new HaQueryHistoryManager(connectionManager.getJdbi(), configuration, new WriteBufferConfiguration());
         try (ExecutorService executorService = Executors.newSingleThreadExecutor();
                 Handle heldHandle = jdbi.open()) {
             Future<List<QueryHistoryManager.QueryDetail>> queryHistory = executorService.submit(() -> queryHistoryManager.fetchQueryHistory(Optional.empty()));
@@ -280,10 +271,10 @@ final class TestJdbcConnectionManagerPool
     private DataStoreConfiguration createConfiguration(Integer maxPoolSize)
     {
         return new DataStoreConfiguration(
-                container.getJdbcUrl(),
-                container.getUsername(),
-                container.getPassword(),
-                container.getDriverClassName(),
+                POSTGRESQL.getJdbcUrl(),
+                POSTGRESQL.getUsername(),
+                POSTGRESQL.getPassword(),
+                POSTGRESQL.getDriverClassName(),
                 true,
                 4,
                 true,

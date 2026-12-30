@@ -1,6 +1,10 @@
 const en_US = {
   Error: {
     Network: "The network has wandered off, try again later",
+    // A 4xx response is not an error of the gateway, so there is nothing about it in the log
+    Http: (status: number) => status >= 500
+      ? `The request failed with HTTP status ${status}, see the Trino Gateway log for details`
+      : `The request failed with HTTP status ${status}`,
   },
   Dashboard: {
     QPH: "QPH",
@@ -23,6 +27,7 @@ const en_US = {
   History: {
     RoutedToTip: "Default all",
     QueryIdTip: "Default all",
+    UserTip: "The user as sent by the client. Trino Gateway does not verify it.",
   },
   Menu: {
     Header: {
@@ -51,10 +56,14 @@ const en_US = {
     OAuth2: "Sign in with external authentication",
     OAuthMethod: "External authentication",
     FormMethod: "Username & password",
+    JwtMethod: "JWT authentication",
+    JwtRequired: "JWT authentication is required. Provide a valid token through the configured identity proxy.",
     SelectMethod: "Select an authentication method",
     NoneAuthTip: "Password not allowed",
     LoginSuccess: "Login success",
+    LoginFailed: "Sign in failed, check the username and password",
     Expiration: "Login has expired, please log in again",
+    Forbidden: "You do not have permission for this action",
     LogoutSuccess: "Logout success",
   },
   Copy: {
@@ -84,9 +93,15 @@ const en_US = {
   },
   RoutingRules: {
       Update: "Routing rule updated successfully",
-      ErrorUpdate: "Failed to update routing rule",
-      ErrorFetch: "Failed to fetch routing rules"
-  },
+      ErrorFetch: "Failed to fetch routing rules",
+      Add: "Add rule",
+      Create: "Routing rule created successfully",
+      Delete: "Routing rule deleted successfully",
+      DeleteConfirm: "Delete this routing rule?",
+      ActionsHint: "One MVEL action per line",
+      NotApplied: "Not applied",
+      Errors: "Errors",
+      LoadError: "Routing rules are not applied. Routing uses the rules that last loaded successfully on this Trino Gateway instance.",  },
 };
 
 type DeepPartial<T> = T extends object

@@ -13,10 +13,6 @@
  */
 package io.trino.gateway.ha.transaction;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
@@ -29,6 +25,11 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 import org.jdbi.v3.core.Jdbi;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -43,15 +44,13 @@ import java.util.function.Supplier;
 import static io.trino.gateway.ha.transaction.PoolStore.trimSlashes;
 import static java.util.Objects.requireNonNull;
 
-/**
- * Request-facing half of the pooled member lifecycle protocol: canonical payload hashing for
- * idempotent steps, independent coordinator process verification, and error classification. It
- * reuses the existing transaction administration token; it adds no credential of its own.
- */
+/// Request-facing half of the pooled member lifecycle protocol: canonical payload hashing for
+/// idempotent steps, independent coordinator process verification, and error classification. It
+/// reuses the existing transaction administration token; it adds no credential of its own.
 @Singleton
 public class PoolLifecycleService
 {
-    private static final ObjectMapper JSON = new ObjectMapper().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
+    private static final ObjectMapper JSON = JsonMapper.builder().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS).build();
 
     private final PoolLifecycleConfiguration config;
     private final int terminalRetentionSeconds;
@@ -78,9 +77,7 @@ public class PoolLifecycleService
         return transactions.isEnabled() && config.isEnabled();
     }
 
-    /**
-     * Reuses the existing administration token and the resource's own role check.
-     */
+    /// Reuses the existing administration token and the resource's own role check.
     public void requireAdmin(HttpServletRequest request)
     {
         if (!isEnabled()) {
@@ -154,11 +151,9 @@ public class PoolLifecycleService
                 .orElseThrow(() -> poolError(404, "POOL_NOT_FOUND", "This member has no failure receipt")));
     }
 
-    /**
-     * Registers an unroutable PREPARING member. The endpoint is taken from the existing Gateway
-     * backend registration, so a member can never be registered against an arbitrary endpoint, and
-     * the coordinator process identity is observed by the Gateway rather than asserted by the caller.
-     */
+    /// Registers an unroutable PREPARING member. The endpoint is taken from the existing Gateway
+    /// backend registration, so a member can never be registered against an arbitrary endpoint, and
+    /// the coordinator process identity is observed by the Gateway rather than asserted by the caller.
     public PoolStore.Member registerMember(String poolId, JsonNode body)
     {
         String backendName = text(body, "backendName");
@@ -192,10 +187,8 @@ public class PoolLifecycleService
                 optionalBoolean(body, "lead"))));
     }
 
-    /**
-     * Certified activation. The receipt describes checks the operator performed against the candidate;
-     * the Gateway records them verbatim and additionally verifies the live process identity itself.
-     */
+    /// Certified activation. The receipt describes checks the operator performed against the candidate;
+    /// the Gateway records them verbatim and additionally verifies the live process identity itself.
     public PoolStore.Member admitMember(String poolId, String instanceId, JsonNode body)
     {
         PoolStore.Member existing = member(poolId, instanceId);
@@ -269,12 +262,10 @@ public class PoolLifecycleService
         return guarded(() -> store.abandonedAdmissionCandidates(poolId, instanceId, abandonedAdmissionAgeMillis));
     }
 
-    /**
-     * Settles a draining member's admissions that can no longer carry work. The controller lists the
-     * candidates, then attests that the coordinator holds no query work; the Gateway verifies the
-     * process identity itself, and the store settles only those candidates, each older than any
-     * request's lifetime.
-     */
+    /// Settles a draining member's admissions that can no longer carry work. The controller lists the
+    /// candidates, then attests that the coordinator holds no query work; the Gateway verifies the
+    /// process identity itself, and the store settles only those candidates, each older than any
+    /// request's lifetime.
     public PoolStore.ReconciliationResult reconcileAbandonedAdmissions(String poolId, String instanceId, JsonNode body)
     {
         Guard guard = guard(body);
@@ -401,14 +392,12 @@ public class PoolLifecycleService
                         PoolStore.PROTOCOL_VERSION, poolId, tenant, "PENDING", null, null, null, 0, null, List.of(), false)));
     }
 
-    /**
-     * Publishes the exact principals that belong to a tenant.
-     * <p>
-     * The Gateway cannot derive these: a tenant's logins are produced by the controller's own
-     * projection, one of them carries no separator at all, and the tenant identifier is not a prefix
-     * of any of them. Publishing the set is what lets the restriction key on the same principal the
-     * coordinator authenticates instead of guessing at a naming convention.
-     */
+    /// Publishes the exact principals that belong to a tenant.
+    /// <p>
+    /// The Gateway cannot derive these: a tenant's logins are produced by the controller's own
+    /// projection, one of them carries no separator at all, and the tenant identifier is not a prefix
+    /// of any of them. Publishing the set is what lets the restriction key on the same principal the
+    /// coordinator authenticates instead of guessing at a naming convention.
     public PoolStore.TenantAdmission publishTenantPrincipals(String poolId, String tenant, JsonNode body)
     {
         JsonNode principals = body == null ? null : body.path("principals");
@@ -435,11 +424,9 @@ public class PoolLifecycleService
         return guarded(() -> store.revokeTenant(poolId, tenant, guard(body), text(body, "reason")));
     }
 
-    /**
-     * Backend names whose pooled member has irreversibly left service. Empty while the feature is
-     * disabled, and deliberately tolerant of database failures: monitoring must not stop because the
-     * lifecycle state is momentarily unreadable.
-     */
+    /// Backend names whose pooled member has irreversibly left service. Empty while the feature is
+    /// disabled, and deliberately tolerant of database failures: monitoring must not stop because the
+    /// lifecycle state is momentarily unreadable.
     public java.util.Set<String> unmonitoredBackendNames()
     {
         if (!isEnabled()) {
@@ -458,10 +445,8 @@ public class PoolLifecycleService
         return guarded(() -> store.operationHistory(poolId, operationId));
     }
 
-    /**
-     * Observes the coordinator process identity. A probe failure is an availability answer, never an
-     * excuse to accept the operator's assertion about which process is running.
-     */
+    /// Observes the coordinator process identity. A probe failure is an availability answer, never an
+    /// excuse to accept the operator's assertion about which process is running.
     private JsonNode probeIdentity(String url)
     {
         try {
@@ -490,14 +475,12 @@ public class PoolLifecycleService
         return guard(body, false);
     }
 
-    /**
-     * @param authorityIsTheIntent for a call whose purpose is to hold or take authority, rather than
-     *         to apply an effect under authority it already holds. Such a call keeps the epoch and
-     *         owner inside its intent hash, so a reissue under a <em>different</em> authority is not
-     *         mistaken for a replay of the previous one: returning the earlier result would report an
-     *         epoch that was never acquired. Ordinary effects exclude the envelope, which is what lets
-     *         the next leader resume a step its predecessor already committed.
-     */
+    /// @param authorityIsTheIntent for a call whose purpose is to hold or take authority, rather than
+    ///         to apply an effect under authority it already holds. Such a call keeps the epoch and
+    ///         owner inside its intent hash, so a reissue under a <em>different</em> authority is not
+    ///         mistaken for a replay of the previous one: returning the earlier result would report an
+    ///         epoch that was never acquired. Ordinary effects exclude the envelope, which is what lets
+    ///         the next leader resume a step its predecessor already committed.
     private Guard guard(JsonNode body, boolean authorityIsTheIntent)
     {
         if (body == null || !body.isObject()) {
@@ -566,32 +549,26 @@ public class PoolLifecycleService
         return value.asLong();
     }
 
-    /**
-     * Fields that carry which controller is acting, not what it is asking for.
-     * <p>
-     * They are excluded from the intent hash on purpose. A step reissued by the next leader after a
-     * takeover carries a different epoch and owner, and if those were part of the hash the reissued
-     * call could never resolve the outcome its predecessor already committed — the step would conflict
-     * with itself forever and the operation could not be resumed. Excluding them makes the recorded
-     * result readable by whoever holds authority next, while the authority fence still governs every
-     * <em>new</em> effect: the epoch and owner are checked before anything is applied.
-     */
+    /// Fields that carry which controller is acting, not what it is asking for.
+    /// <p>
+    /// They are excluded from the intent hash on purpose. A step reissued by the next leader after a
+    /// takeover carries a different epoch and owner, and if those were part of the hash the reissued
+    /// call could never resolve the outcome its predecessor already committed — the step would conflict
+    /// with itself forever and the operation could not be resumed. Excluding them makes the recorded
+    /// result readable by whoever holds authority next, while the authority fence still governs every
+    /// <em>new</em> effect: the epoch and owner are checked before anything is applied.
     private static final Set<String> AUTHORITY_ENVELOPE = Set.of("controllerEpoch", "ownerIdentity");
 
-    /**
-     * SHA-256 over the canonical form of the request body's business intent, so an identical replay
-     * resolves to the recorded result and a changed intent under the same step identity is a conflict.
-     */
+    /// SHA-256 over the canonical form of the request body's business intent, so an identical replay
+    /// resolves to the recorded result and a changed intent under the same step identity is a conflict.
     static String canonicalHash(JsonNode body)
     {
         return hash(body, true);
     }
 
-    /**
-     * The same canonical hash, keeping the authority envelope, for a call that exists to hold or take
-     * authority. Without it, a reissue under a new epoch would resolve the earlier result and report an
-     * authority the caller never acquired.
-     */
+    /// The same canonical hash, keeping the authority envelope, for a call that exists to hold or take
+    /// authority. Without it, a reissue under a new epoch would resolve the earlier result and report an
+    /// authority the caller never acquired.
     static String canonicalHashWithAuthority(JsonNode body)
     {
         return hash(body, false);
@@ -604,11 +581,11 @@ public class PoolLifecycleService
             if (excludeAuthorityEnvelope) {
                 AUTHORITY_ENVELOPE.forEach(intent::remove);
             }
-            byte[] canonical = JSON.writer(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+            byte[] canonical = JSON.writer(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
                     .writeValueAsBytes(intent);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical));
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw poolError(400, "POOL_VALIDATION", "The request body cannot be canonicalized");
         }
         catch (NoSuchAlgorithmException e) {

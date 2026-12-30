@@ -35,9 +35,7 @@ import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
-/**
- * Retries complete database operations, never individual statements in an aborted transaction.
- */
+/// Retries complete database operations, never individual statements in an aborted transaction.
 public final class GatewayDatabase
 {
     private static final Logger log = Logger.get(GatewayDatabase.class);

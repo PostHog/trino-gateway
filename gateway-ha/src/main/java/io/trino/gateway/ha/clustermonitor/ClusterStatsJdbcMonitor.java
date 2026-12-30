@@ -33,6 +33,7 @@ import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeoutException;
 
+import static io.trino.gateway.ha.clustermonitor.MonitorUtils.logHealthCheckError;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class ClusterStatsJdbcMonitor
@@ -54,8 +55,8 @@ public class ClusterStatsJdbcMonitor
         properties.setProperty("user", backendStateConfiguration.getUsername());
         properties.setProperty("password", backendStateConfiguration.getPassword());
         properties.setProperty("SSL", String.valueOf(backendStateConfiguration.getSsl()));
-        // explicitPrepare is a valid property for Trino versions >= 431. To avoid compatibility
-        // issues with versions < 431, this property is left unset when explicitPrepare=true, which is the default
+        // explicitPrepare defaults to false, so prepared statements run as a single query.
+        // The JDBC driver defaults to true, so the property is left unset when explicitPrepare=true
         if (!monitorConfiguration.isExplicitPrepare()) {
             properties.setProperty("explicitPrepare", "false");
         }
@@ -100,10 +101,10 @@ public class ClusterStatsJdbcMonitor
                     .build();
         }
         catch (TimeoutException e) {
-            log.error(e, "Timed out fetching status for %s backend", url);
+            logHealthCheckError(log, backend, e, "Timed out fetching status for %s backend".formatted(url));
         }
         catch (Exception e) {
-            log.error(e, "Could not fetch status for %s backend", url);
+            logHealthCheckError(log, backend, e, "Could not fetch status for %s backend".formatted(url));
         }
         return clusterStats.build();
     }

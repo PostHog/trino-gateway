@@ -32,9 +32,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-/**
- * Fake Prometheus HTTP API. Each query name maps to a response. Unknown queries return an empty vector.
- */
+/// Fake Prometheus HTTP API. Each query name maps to a response. Unknown queries return an empty vector.
 public final class FakePrometheus
         implements Closeable
 {
@@ -70,10 +68,8 @@ public final class FakePrometheus
         }
     }
 
-    /**
-     * Decodes the {@code query} parameter as Prometheus-compatible servers do: from the form body of a
-     * POST, or from the URL query string, where {@code +} means a space.
-     */
+    /// Decodes the {@code query} parameter as Prometheus-compatible servers do: from the form body of a
+    /// POST, or from the URL query string, where {@code +} means a space.
     private static String decodedQuery(RecordedRequest request)
     {
         String encoded = "POST".equals(request.getMethod())

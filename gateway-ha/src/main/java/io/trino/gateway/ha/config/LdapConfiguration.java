@@ -13,22 +13,20 @@
  */
 package io.trino.gateway.ha.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import io.airlift.log.Logger;
 import org.apache.directory.api.ldap.model.exception.LdapInvalidDnException;
 import org.apache.directory.api.ldap.model.name.Dn;
 import org.apache.directory.api.ldap.model.name.Rdn;
+import tools.jackson.core.JacksonException;
 
-import java.io.IOException;
 import java.nio.file.Path;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.gateway.ha.util.ConfigurationUtils.YAML_MAPPER;
 
 public class LdapConfiguration
 {
     private static final Logger log = Logger.get(LdapConfiguration.class);
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper(new YAMLFactory());
     private static final String USER_PLACEHOLDER = "${USER}";
     // Stand-in login name used to check that the pattern resolves to a parseable DN
     private static final String VALIDATION_USER = "validation-user";
@@ -92,9 +90,9 @@ public class LdapConfiguration
     {
         LdapConfiguration configuration = null;
         try {
-            configuration = OBJECT_MAPPER.readValue(Path.of(path).toFile(), LdapConfiguration.class);
+            configuration = YAML_MAPPER.readValue(Path.of(path).toFile(), LdapConfiguration.class);
         }
-        catch (IOException e) {
+        catch (JacksonException e) {
             log.error(e, "Error loading configuration file");
             throw new RuntimeException(e);
         }
@@ -102,10 +100,8 @@ public class LdapConfiguration
         return configuration;
     }
 
-    /**
-     * Rejects values that cannot work at authentication time, so that a bad configuration
-     * fails while the gateway starts instead of failing every login attempt.
-     */
+    /// Rejects values that cannot work at authentication time, so that a bad configuration
+    /// fails while the gateway starts instead of failing every login attempt.
     public void validate()
     {
         if (ldapUserDnPattern == null || ldapUserDnPattern.isEmpty()) {
@@ -198,12 +194,10 @@ public class LdapConfiguration
         this.ldapUserSearch = ldapUserSearch;
     }
 
-    /**
-     * Template used to derive a user DN directly from the login name, for example
-     * {@code uid=${USER},ou=people,dc=example,dc=com}. When set, authentication binds
-     * as that DN without first searching for the user entry. When unset, the
-     * {@link #getLdapUserSearch() search} based flow is used instead.
-     */
+    /// Template used to derive a user DN directly from the login name, for example
+    /// `uid=${USER},ou=people,dc=example,dc=com`. When set, authentication binds
+    /// as that DN without first searching for the user entry. When unset, the
+    /// [search][#getLdapUserSearch] based flow is used instead.
     public String getLdapUserDnPattern()
     {
         return ldapUserDnPattern;

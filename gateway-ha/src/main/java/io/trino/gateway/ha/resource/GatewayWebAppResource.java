@@ -13,7 +13,9 @@
  */
 package io.trino.gateway.ha.resource;
 
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.gateway.ha.clustermonitor.ClusterStats;
 import io.trino.gateway.ha.clustermonitor.TrinoStatus;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
@@ -24,6 +26,7 @@ import io.trino.gateway.ha.config.UIConfiguration;
 import io.trino.gateway.ha.domain.Result;
 import io.trino.gateway.ha.domain.RoutingRule;
 import io.trino.gateway.ha.domain.TableData;
+import io.trino.gateway.ha.domain.request.DeleteRoutingRuleRequest;
 import io.trino.gateway.ha.domain.request.QueryDistributionRequest;
 import io.trino.gateway.ha.domain.request.QueryHistoryRequest;
 import io.trino.gateway.ha.domain.response.BackendResponse;
@@ -33,6 +36,8 @@ import io.trino.gateway.ha.router.GatewayBackendManager;
 import io.trino.gateway.ha.router.HaGatewayManager;
 import io.trino.gateway.ha.router.QueryHistoryManager;
 import io.trino.gateway.ha.router.RoutingRulesManager;
+import io.trino.gateway.ha.router.RoutingRulesNotAppliedException;
+import io.trino.gateway.ha.router.RoutingRulesReloadException;
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
@@ -44,7 +49,6 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.SecurityContext;
 
-import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -52,6 +56,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.Objects.requireNonNull;
@@ -60,6 +65,7 @@ import static java.util.Objects.requireNonNullElse;
 @Path("/webapp")
 public class GatewayWebAppResource
 {
+    private static final Logger log = Logger.get(GatewayWebAppResource.class);
     private static final LocalDateTime START_TIME = LocalDateTime.now(ZoneId.systemDefault());
     private static final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
     private final GatewayBackendManager gatewayBackendManager;
@@ -159,7 +165,8 @@ public class GatewayWebAppResource
         Integer latestHour = query.latestHour();
         Long ts = System.currentTimeMillis() - (latestHour * 60 * 60 * 1000);
         List<DistributionResponse.LineChart> lineChart = queryHistoryManager.findDistribution(ts);
-        lineChart.forEach(qh -> qh.setName(urlToNameMap.get(qh.getBackendUrl())));
+        // Query history of a backend that was removed, or whose URL changed, matches no backend name
+        lineChart.forEach(qh -> qh.setName(urlToNameMap.getOrDefault(qh.getBackendUrl(), qh.getBackendUrl())));
         Map<String, List<DistributionResponse.LineChart>> lineChartMap = lineChart.stream().collect(Collectors.groupingBy(DistributionResponse.LineChart::getName));
         List<DistributionResponse.DistributionChart> distributionChart = lineChartMap.values().stream().map(d -> {
             DistributionResponse.DistributionChart dc = new DistributionResponse.DistributionChart();
@@ -226,18 +233,34 @@ public class GatewayWebAppResource
     @Produces(MediaType.APPLICATION_JSON)
     @Path("/getRoutingRules")
     public Response getRoutingRules()
-            throws IOException
     {
         if (hostnameRoutingEnabled) {
             return Response.status(Response.Status.NO_CONTENT)
                     .entity(Result.fail("Routing rules are disabled for hostname-only pooled routing")).build();
         }
-        if (isRulesEngineEnabled && ruleType == RulesType.EXTERNAL) {
+        if (!isRulesEngineEnabled) {
+            // No rules file has to be configured when the rules engine is not in use
+            return Response.ok(Result.ok(ImmutableList.of())).build();
+        }
+        if (isExternalRouting()) {
             return Response.status(Response.Status.NO_CONTENT)
                     .entity(Result.fail("Routing rules are managed by an external service")).build();
         }
-        List<RoutingRule> routingRulesList = routingRulesManager.getRoutingRules();
-        return Response.ok(Result.ok(routingRulesList)).build();
+        return Response.ok(Result.ok(routingRulesManager.getRoutingRulesWithStatus())).build();
+    }
+
+    /// Why the routing rules failed to load on this pod, so that routing does not use the stored rules, or null
+    @GET
+    @RolesAllowed("ADMIN")
+    @Produces(MediaType.APPLICATION_JSON)
+    @Path("/getRoutingRulesLoadError")
+    public Response getRoutingRulesLoadError()
+    {
+        if (!isRulesEngineEnabled || isExternalRouting()) {
+            return Response.ok(Result.ok()).build();
+        }
+        // Result.ok(String) would put the error in msg
+        return Response.ok(Result.ok("Successful.", routingRulesManager.getLoadError().orElse(null))).build();
     }
 
     @POST
@@ -246,14 +269,69 @@ public class GatewayWebAppResource
     @Produces(MediaType.APPLICATION_JSON)
     @Path("/updateRoutingRules")
     public Response updateRoutingRules(RoutingRule routingRule)
-            throws IOException
+    {
+        return modifyRoutingRules(() -> routingRulesManager.updateRoutingRule(routingRule));
+    }
+
+    @POST
+    @RolesAllowed("ADMIN")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @Path("/createRoutingRule")
+    public Response createRoutingRule(RoutingRule routingRule)
+    {
+        return modifyRoutingRules(() -> routingRulesManager.createRoutingRule(routingRule));
+    }
+
+    @POST
+    @RolesAllowed("ADMIN")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @Path("/deleteRoutingRule")
+    public Response deleteRoutingRule(DeleteRoutingRuleRequest request)
+    {
+        return modifyRoutingRules(() -> routingRulesManager.deleteRoutingRule(request == null ? null : request.name()));
+    }
+
+    private boolean isExternalRouting()
+    {
+        return isRulesEngineEnabled && ruleType == RulesType.EXTERNAL;
+    }
+
+    private Response modifyRoutingRules(Supplier<List<RoutingRule>> modification)
     {
         if (hostnameRoutingEnabled) {
             return Response.status(Response.Status.CONFLICT)
                     .entity(Result.fail("Routing rules are disabled for hostname-only pooled routing")).build();
         }
-        List<RoutingRule> routingRulesList = routingRulesManager.updateRoutingRule(routingRule);
-        return Response.ok(Result.ok(routingRulesList)).build();
+        if (!isRulesEngineEnabled) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Result.fail("Routing rules engine is not enabled")).build();
+        }
+        if (isExternalRouting()) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Result.fail("Routing rules are managed by an external service")).build();
+        }
+        try {
+            return Response.ok(Result.ok(modification.get())).build();
+        }
+        catch (IllegalArgumentException e) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(Result.fail(e.getMessage())).build();
+        }
+        catch (RoutingRulesReloadException e) {
+            // The change is saved, so this is a success; the empty list keeps the response type
+            log.warn(e, "Routing rule change was saved, but the rule list could not be reloaded");
+            return Response.ok(Result.ok(e.getMessage(), ImmutableList.of())).build();
+        }
+        catch (RoutingRulesNotAppliedException e) {
+            // The change is saved, so this is a success; the message warns that routing does not use it yet
+            log.warn("%s", e.getMessage());
+            return Response.ok(Result.ok(e.getMessage(), e.getRules())).build();
+        }
+        catch (RuntimeException e) {
+            log.error(e, "Failed to change routing rules");
+            return Response.serverError().entity(Result.fail("Failed to change routing rules: " + e.getMessage())).build();
+        }
     }
 
     @GET

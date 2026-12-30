@@ -27,9 +27,7 @@ import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
 
-/**
- * Host is a routing key, never proof of tenant authentication or authorization.
- */
+/// Host is a routing key, never proof of tenant authentication or authorization.
 public final class HostnameRoutingGroupSelector
         implements RoutingGroupSelector
 {

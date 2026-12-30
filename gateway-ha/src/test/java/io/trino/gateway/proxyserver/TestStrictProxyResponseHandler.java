@@ -35,7 +35,7 @@ final class TestStrictProxyResponseHandler
     void acceptsExactLimit()
             throws Exception
     {
-        assertThat(handle("{}".getBytes(UTF_8), 2).body()).isEqualTo("{}");
+        assertThat(new String(handle("{}".getBytes(UTF_8), 2).body(), UTF_8)).isEqualTo("{}");
     }
 
     @Test

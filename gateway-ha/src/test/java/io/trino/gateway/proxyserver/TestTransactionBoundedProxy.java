@@ -114,7 +114,7 @@ class TestTransactionBoundedProxy
         proxy = mock(HttpClient.class);
         raw = SettableFuture.create();
         HttpResponseFuture<?> future = new TestingResponseFuture(raw);
-        doReturn(future).when(proxy).executeAsync(any(), any());
+        doReturn(future).when(proxy).executeAsync(any(), any(io.airlift.http.client.ResponseHandler.class));
         history = mock(QueryHistoryManager.class);
         handler = new ProxyRequestHandler(proxy, mock(io.trino.gateway.ha.router.RoutingManager.class), history, mock(OAuth2RoutingStore.class), config);
         handler.setTransactionAwareness(service);
@@ -165,7 +165,7 @@ class TestTransactionBoundedProxy
     void synchronousDispatchFailureRetainsUncertaintyAndReleasesCapacity()
     {
         RoutingTargetResponse target = resolve();
-        when(proxy.executeAsync(any(), any())).thenThrow(new IllegalStateException("synthetic queue rejection"));
+        when(proxy.executeAsync(any(), any(io.airlift.http.client.ResponseHandler.class))).thenThrow(new IllegalStateException("synthetic queue rejection"));
         assertThatThrownBy(() -> handler.getRequest(target.modifiedRequest(), mock(AsyncResponse.class), target.routingDestination()))
                 .isInstanceOf(IllegalStateException.class);
         verify(store).markUncertain(any(), eq(true));

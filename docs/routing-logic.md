@@ -40,6 +40,18 @@ polls a URI of the form
 `v1/statement/executing/queryid/nonce/counter`. The Trino Gateway will extract
 the queryid from this URI.
 
+Trino Gateway keeps the mapping in memory and in the query history in the
+database. A request can carry a query ID that is in neither, for example when
+it reaches another Trino Gateway server while the database is unavailable. With
+the default [`INFO_API` health check](installation.md#info_api-default) and
+Trino 477 or later, Trino Gateway then routes the request by the coordinator ID
+at the end of the query ID, such as `97vpz` in `20261126_004513_00000_97vpz`.
+The health check reads the coordinator ID of each Trino cluster from
+`/v1/info`. The coordinator draws a new ID on every start, so the mapping is at
+most one monitor `taskDelay` old. Otherwise, the request goes to the default
+routing group. Trino Gateway does not keep that fallback in memory, so each
+further request with the query ID looks up the query history again.
+
 ### Routing based on cookies
 
 OAuth2 authentication requires that the same cluster is used for each step of
@@ -106,7 +118,7 @@ routing above cannot solve this on its own: the CLI/driver poll loop does not
 carry cookies.
 
 When `routing.oauth2RoutingEnabled` is set to true, Trino Gateway records the
-`authId`/`authIdHash` advertised in the `401` challenge together with the
+`authId` and `authIdHash` advertised in the `401` challenge together with the
 coordinator that issued it, and pins every later request of that handshake —
 the poll loop, the initiate redirect, and the callback — back to the same
 coordinator:
@@ -116,12 +128,26 @@ routing:
   oauth2RoutingEnabled: true
 ```
 
-Pins are stored in the gateway's database so they are visible across every
-Trino Gateway instance, and are cleaned up automatically; see
-`dataStore.oauth2RoutingRetention` (default `1h`) to change how long a
-pin is kept. If the pinned coordinator becomes unavailable before the
-handshake completes, Trino Gateway drops the pin and asks the client to
-re-authenticate, since the handshake cannot be resumed on another coordinator.
+Pins are stored in the gateway's database under a one-way hash of the
+handshake id (`pin_key`), so the table does not expose the ids needed to poll
+for or complete another user's login. They are visible across every Trino
+Gateway instance, and are cleaned up automatically; see
+`dataStore.oauth2RoutingRetention` (20 minutes by default) to change how long
+a pin is kept.
+
+A pin is dropped, and the client is forced to re-authenticate, when its
+coordinator is deactivated, removed or unhealthy, since no other coordinator
+can finish the handshake. In pooled mode, this applies when the pinned member
+becomes unavailable, and an exchange with an unknown id is also forced to
+re-authenticate.
+
+Trino Gateway keeps these ids out of its own log lines, but the HTTP request
+log records the raw request path and query, including the `authId`, the
+`authIdHash`, and the callback's `code` and `state`. Anyone who can read that
+log while a login is in progress can take it over, so restrict access to the
+log or disable it when OAuth2 routing is enabled; see
+[Configure OAuth2 token-exchange routing](installation.md#configure-oauth2-token-exchange-routing)
+before enabling this feature.
 
 This feature is off by default.
 

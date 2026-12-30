@@ -72,22 +72,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-/**
- * Pooled tenant traffic over the approved transport: HTTPS terminates at the Gateway and the hop to a
- * pooled coordinator is internal plain HTTP with trusted forwarded metadata.
- * <p>
- * The whole production module graph runs, tenant statements go through the real proxy, and a coordinator
- * double records exactly what arrives. It asserts the properties the transport decision depends on:
- * the Gateway's own forwarded protocol is what the coordinator sees, a client cannot inject forwarded
- * metadata, credentials are neither verified nor weakened by the Gateway, and query and transaction
- * continuations stay pinned to their member.
- * <p>
- * The Gateway under test listens on plain HTTP, as it does in the deployed shape behind a
- * TLS-terminating load balancer. {@code routing.forwardedProto} and {@code routing.forwardedPort}
- * make it assert the external {@code https} and {@code 443} to the coordinator instead of its own
- * connection scheme and port.
- * What is verified is that the value the coordinator sees is the Gateway's, never the client's.
- */
+/// Pooled tenant traffic over the approved transport: HTTPS terminates at the Gateway and the hop to a
+/// pooled coordinator is internal plain HTTP with trusted forwarded metadata.
+/// <p>
+/// The whole production module graph runs, tenant statements go through the real proxy, and a coordinator
+/// double records exactly what arrives. It asserts the properties the transport decision depends on:
+/// the Gateway's own forwarded protocol is what the coordinator sees, a client cannot inject forwarded
+/// metadata, credentials are neither verified nor weakened by the Gateway, and query and transaction
+/// continuations stay pinned to their member.
+/// <p>
+/// The Gateway under test listens on plain HTTP, as it does in the deployed shape behind a
+/// TLS-terminating load balancer. {@code routing.forwardedProto} and {@code routing.forwardedPort}
+/// make it assert the external {@code https} and {@code 443} to the coordinator instead of its own
+/// connection scheme and port.
+/// What is verified is that the value the coordinator sees is the Gateway's, never the client's.
 @TestInstance(PER_CLASS)
 @Execution(SAME_THREAD)
 @Isolated
@@ -598,9 +596,7 @@ class TestPooledTransportHttp
     // Helpers
     // ------------------------------------------------------------------------------------------------
 
-    /**
-     * The query identity the coordinator issued, read from the results the client received.
-     */
+    /// The query identity the coordinator issued, read from the results the client received.
     private static String dispatchedQueryId(Reply reply)
     {
         int start = reply.body().indexOf("\"id\":\"") + 6;
@@ -667,13 +663,11 @@ class TestPooledTransportHttp
         return send("POST", "/v1/statement", "SELECT 1", host, basic(user, password), extraHeaders);
     }
 
-    /**
-     * One real HTTP/1.1 request written on a socket.
-     * <p>
-     * The request line, {@code Host} and every forwarded header are under the test's control, which is
-     * the whole point here: the routed host is what the restriction keys on, and a client-supplied
-     * forwarded header must not be able to replace it.
-     */
+    /// One real HTTP/1.1 request written on a socket.
+    /// <p>
+    /// The request line, {@code Host} and every forwarded header are under the test's control, which is
+    /// the whole point here: the routed host is what the restriction keys on, and a client-supplied
+    /// forwarded header must not be able to replace it.
     private Reply send(String method, String path, String body, String host, String authorization, Map<String, String> extraHeaders)
             throws Exception
     {
@@ -706,9 +700,7 @@ class TestPooledTransportHttp
         }
     }
 
-    /**
-     * A parsed HTTP response: status, headers and body, with chunked and fixed-length framing.
-     */
+    /// A parsed HTTP response: status, headers and body, with chunked and fixed-length framing.
     private record Reply(int status, Map<String, List<String>> headers, String body)
     {
         static Reply read(java.io.InputStream stream)
@@ -751,9 +743,7 @@ class TestPooledTransportHttp
             return new Reply(status, Map.copyOf(headers), body);
         }
 
-        /**
-         * Reads one chunked body, so the response is framed rather than read to end of stream.
-         */
+        /// Reads one chunked body, so the response is framed rather than read to end of stream.
         private static String readChunked(java.io.InputStream stream)
                 throws IOException
         {

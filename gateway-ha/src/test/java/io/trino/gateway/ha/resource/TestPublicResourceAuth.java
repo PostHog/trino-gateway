@@ -41,6 +41,7 @@ import io.trino.gateway.ha.security.AuthorizationManager;
 import io.trino.gateway.ha.security.AuthorizedExceptionMapper;
 import io.trino.gateway.ha.security.LbAuthorizer;
 import io.trino.gateway.ha.security.LbFormAuthManager;
+import io.trino.gateway.ha.security.LbJwtManager;
 import io.trino.gateway.ha.security.LbKeyProvider;
 import io.trino.gateway.ha.security.LbOAuthManager;
 import io.trino.gateway.ha.security.ResourceSecurityDynamicFeature;
@@ -122,7 +123,7 @@ final class TestPublicResourceAuth
                 "user1", new UserConfiguration("USER", "user-pass"),
                 "api1", new UserConfiguration("API", "api-pass"),
                 "norole", new UserConfiguration("NONE", "norole-pass")));
-        configuration.setAuthentication(new AuthenticationConfiguration(List.of("form"), null, formConfig));
+        configuration.setAuthentication(new AuthenticationConfiguration(List.of("form"), null, formConfig, null));
 
         formAuthManager = new LbFormAuthManager(
                 formConfig,
@@ -143,6 +144,7 @@ final class TestPublicResourceAuth
                     binder.bind(AuthorizationManager.class).in(Scopes.SINGLETON);
                     binder.bind(Authorizer.class).toInstance(new LbAuthorizer(authorization));
                     binder.bind(LbOAuthManager.class).toProvider(() -> null);
+                    binder.bind(LbJwtManager.class).toProvider(() -> null);
                     binder.bind(LbFormAuthManager.class).toInstance(formAuthManager);
                     binder.bind(ContainerRequestFilter.class).to(ChainedAuthFilter.class).in(Scopes.SINGLETON);
                     jaxrsBinder(binder).bind(RolesAllowedDynamicFeature.class);

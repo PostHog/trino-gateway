@@ -48,21 +48,29 @@ public class LbFilter
         this.lbUnauthorizedHandler = requireNonNull(lbUnauthorizedHandler, "lbUnauthorizedHandler is null");
     }
 
-    /**
-     * Filters requests by checking for the token cookie and authorization header,
-     * and authenticates the user using the filter's authenticator.
-     */
+    /// Filters requests by checking the Authorization header, falling back to the token cookie,
+    /// and authenticates the user using the filter's authenticator.
     @Override
     public void filter(final ContainerRequestContext requestContext)
             throws WebApplicationException
     {
-        // Checks for cookie, if not find then search for authorization header
         try {
-            String idToken = Optional
-                    .ofNullable(requestContext.getCookies().get(SessionCookie.OAUTH_ID_TOKEN))
-                    .map(Cookie::getValue)
-                    .orElse(getToken(requestContext.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)));
+            String authorizationHeader = requestContext.getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+            String idToken;
+            if (authorizationHeader != null) {
+                // Do not fall back to the cookie, so that another filter in the chain can handle other schemes
+                idToken = getToken(authorizationHeader);
+            }
+            else {
+                idToken = Optional.ofNullable(requestContext.getCookies().get(SessionCookie.OAUTH_ID_TOKEN))
+                        .map(Cookie::getValue)
+                        .orElse(null);
+            }
 
+            if (idToken == null) {
+                // No token for this scheme, so leave the request to the next filter in the chain without decoding anything
+                throw new AuthenticationException("No token");
+            }
             LbPrincipal principal = idTokenAuthenticator.authenticate(idToken)
                     .orElseThrow(() -> new AuthenticationException("Authentication error"));
             requestContext.setSecurityContext(new SecurityContext()
@@ -97,12 +105,10 @@ public class LbFilter
         }
     }
 
-    /**
-     * Parses a value of the `Authorization` header in the form of `Bearer a892bf3e284da9bb40648ab10`.
-     *
-     * @param header the value of the `Authorization` header
-     * @return a token
-     */
+    /// Parses a value of the `Authorization` header in the form of `Bearer a892bf3e284da9bb40648ab10`.
+    ///
+    /// @param header the value of the `Authorization` header
+    /// @return a token
     @Nullable
     private String getToken(String header)
     {

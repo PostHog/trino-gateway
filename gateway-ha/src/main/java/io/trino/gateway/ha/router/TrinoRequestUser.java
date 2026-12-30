@@ -18,18 +18,23 @@ import com.auth0.jwt.exceptions.JWTDecodeException;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.SerializerProvider;
-import com.fasterxml.jackson.databind.annotation.JsonSerialize;
-import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWEDecrypter;
+import com.nimbusds.jose.JWEObject;
+import com.nimbusds.jose.KeyLengthException;
+import com.nimbusds.jose.crypto.AESDecrypter;
+import com.nimbusds.jose.util.Base64URL;
+import com.nimbusds.jose.util.JSONObjectUtils;
 import com.nimbusds.oauth2.sdk.ParseException;
 import com.nimbusds.oauth2.sdk.Request;
+import com.nimbusds.oauth2.sdk.http.HTTPRequest;
 import com.nimbusds.oauth2.sdk.token.BearerAccessToken;
 import com.nimbusds.openid.connect.sdk.UserInfoRequest;
 import com.nimbusds.openid.connect.sdk.UserInfoResponse;
 import com.nimbusds.openid.connect.sdk.claims.UserInfo;
+import io.airlift.compress.v3.zstd.ZstdInputStream;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.config.RequestAnalyzerConfig;
 import io.trino.gateway.ha.security.ClientCertificateUserResolver;
@@ -37,7 +42,14 @@ import io.trino.gateway.ha.security.UserMappingException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.HttpHeaders;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.annotation.JsonSerialize;
+import tools.jackson.databind.ser.std.StdSerializer;
 
+import javax.crypto.spec.SecretKeySpec;
+
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -47,6 +59,7 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static com.nimbusds.openid.connect.sdk.UserInfoResponse.parse;
+import static java.lang.Math.toIntExact;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
@@ -62,12 +75,14 @@ public class TrinoRequestUser
     private static final Logger log = Logger.get(TrinoRequestUser.class);
 
     private final Optional<LoadingCache<String, UserInfo>> userInfoCache;
+    private final Optional<JWEDecrypter> jweDecrypter;
 
-    private TrinoRequestUser(ContainerRequestContext request, HttpServletRequest servletRequest, ClientCertificateUserResolver clientCertificateUserResolver, String userField, Optional<LoadingCache<String, UserInfo>> userInfoCache)
+    private TrinoRequestUser(ContainerRequestContext request, HttpServletRequest servletRequest, ClientCertificateUserResolver clientCertificateUserResolver, String userField, Optional<LoadingCache<String, UserInfo>> userInfoCache, Optional<JWEDecrypter> jweDecrypter, String userInfoUserField)
             throws UserMappingException
     {
         this.userInfoCache = requireNonNull(userInfoCache);
-        user = extractUser(request, servletRequest, clientCertificateUserResolver, userField);
+        this.jweDecrypter = requireNonNull(jweDecrypter);
+        user = extractUser(request, servletRequest, clientCertificateUserResolver, userField, requireNonNull(userInfoUserField));
     }
 
     @JsonCreator
@@ -86,6 +101,7 @@ public class TrinoRequestUser
             }
         });
         userInfoCache = Optional.empty();
+        jweDecrypter = Optional.empty();
     }
 
     @SuppressWarnings("unused")
@@ -133,7 +149,7 @@ public class TrinoRequestUser
         });
     }
 
-    private Optional<String> extractUser(ContainerRequestContext requestContext, HttpServletRequest servletRequest, ClientCertificateUserResolver clientCertificateUserResolver, String userField)
+    private Optional<String> extractUser(ContainerRequestContext requestContext, HttpServletRequest servletRequest, ClientCertificateUserResolver clientCertificateUserResolver, String userField, String userInfoUserField)
             throws UserMappingException
     {
         Optional<String> clientCertificateIdentity = extractUserFromClientCertificate(servletRequest, clientCertificateUserResolver);
@@ -146,7 +162,7 @@ public class TrinoRequestUser
             return Optional.of(header);
         }
 
-        Optional<String> user = extractUserFromAuthorizationHeader(requestContext.getHeaderString(HttpHeaders.AUTHORIZATION), userField);
+        Optional<String> user = extractUserFromAuthorizationHeader(requestContext.getHeaderString(HttpHeaders.AUTHORIZATION), userField, userInfoUserField);
         if (user.isPresent()) {
             return user;
         }
@@ -164,30 +180,34 @@ public class TrinoRequestUser
         return clientCertificateUserResolver.resolveMappedUser(servletRequest);
     }
 
-    private Optional<String> extractUserFromAuthorizationHeader(String header, String userField)
+    private Optional<String> extractUserFromAuthorizationHeader(String header, String userField, String userInfoUserField)
     {
         if (header == null) {
             return Optional.empty();
         }
 
-        if (header.contains("Basic")) {
+        // Match the scheme before the first space, ignoring case, like the bearer path
+        int space = header.indexOf(' ');
+        if (space > 0 && header.substring(0, space).equalsIgnoreCase("basic")) {
             try {
-                return Optional.of(new String(Base64.getDecoder().decode(header.split(" ")[1]), StandardCharsets.UTF_8).split(":")[0]);
+                String credentials = new String(Base64.getDecoder().decode(header.substring(space + 1).trim()), StandardCharsets.UTF_8);
+                String user = credentials.split(":", 2)[0];
+                return user.isEmpty() ? Optional.empty() : Optional.of(user);
             }
             catch (IllegalArgumentException e) {
-                log.error(e, "Authorization: Basic header contains invalid base64");
-                log.debug("Invalid header value: " + header.split(" ")[1]);
+                // The header comes from the client, so a malformed one is not an error of Trino Gateway
+                log.debug("Authorization: Basic header contains invalid base64");
                 return Optional.empty();
             }
         }
 
         if (header.toLowerCase(ENGLISH).contains("bearer")) {
-            return extractUserFromBearerAuth(header, userField);
+            return extractUserFromBearerAuth(header, userField, userInfoUserField);
         }
         return Optional.empty();
     }
 
-    private Optional<String> extractUserFromBearerAuth(String header, String userField)
+    private Optional<String> extractUserFromBearerAuth(String header, String userField, String userInfoUserField)
     {
         log.debug("Trying to extract user from bearer token");
         int space = header.indexOf(' ');
@@ -201,8 +221,11 @@ public class TrinoRequestUser
             log.debug("Trying to extract from JWS");
             try {
                 DecodedJWT jwt = JWT.decode(token);
-                if (jwt.getClaims().containsKey(userField)) {
-                    return Optional.of(jwt.getClaim(userField).asString());
+                // A claim that is blank or not a string, such as a number, is treated like a missing claim
+                Optional<String> user = Optional.ofNullable(jwt.getClaim(userField).asString())
+                        .filter(value -> !value.isBlank());
+                if (user.isPresent()) {
+                    return user;
                 }
             }
             catch (JWTDecodeException e) {
@@ -210,10 +233,17 @@ public class TrinoRequestUser
             }
         }
 
+        if (jweDecrypter.isPresent() && token.split("\\.").length == 5) { // Trino sends a JWE token when refresh tokens are enabled
+            Optional<String> user = extractUserFromTrinoJwe(token, userField);
+            if (user.isPresent()) {
+                return user;
+            }
+        }
+
         if (userInfoCache.isPresent()) {
             try {
-                userInfo = Optional.of(userInfoCache.orElseThrow().get(token));
-                return Optional.of(userInfo.orElseThrow().getSubject().toString());
+                userInfo = Optional.ofNullable(userInfoCache.orElseThrow().get(token));
+                return userInfo.map(info -> userFromUserInfo(info, userInfoUserField));
             }
             catch (RuntimeException e) {
                 log.error(e, "Could not get userInfo");
@@ -222,13 +252,43 @@ public class TrinoRequestUser
         return Optional.empty();
     }
 
+    // The JWE payload is an unsecured JWT. Trino compresses the JWT claims with ZSTD.
+    private Optional<String> extractUserFromTrinoJwe(String token, String userField)
+    {
+        try {
+            JWEObject jwe = JWEObject.parse(token);
+            jwe.decrypt(jweDecrypter.orElseThrow());
+            byte[] compressed = Base64URL.from(jwe.getPayload().toString().split("\\.")[1]).decode();
+            byte[] claims = new ZstdInputStream(new ByteArrayInputStream(compressed)).readAllBytes();
+            return Optional.ofNullable(JSONObjectUtils.getString(JSONObjectUtils.parse(new String(claims, StandardCharsets.UTF_8)), userField));
+        }
+        catch (java.text.ParseException | JOSEException | IOException | RuntimeException e) {
+            log.debug("Bearer token is not a Trino JWE, or oauthRefreshTokensSecretKey does not match: %s", e.toString());
+            return Optional.empty();
+        }
+    }
+
+    private static String userFromUserInfo(UserInfo userInfo, String userField)
+    {
+        String user = userInfo.getStringClaim(userField);
+        if (user == null || user.isBlank()) {
+            log.debug("userinfo response has no usable %s claim, using sub", userField);
+            return userInfo.getSubject().getValue();
+        }
+        // Nimbus trims sub the same way
+        return user.trim();
+    }
+
     public static class TrinoRequestUserProvider
     {
         private static final Logger log = Logger.get(TrinoRequestUserProvider.class);
         private final String userField;
+        private final String userInfoUserField;
         private final ClientCertificateUserResolver clientCertificateUserResolver;
         private final Optional<URI> oauthUserInfoUrl;
         private final Optional<LoadingCache<String, UserInfo>> userInfoCache;
+        private final Optional<JWEDecrypter> jweDecrypter;
+        private final int userInfoTimeoutMillis;
 
         public TrinoRequestUserProvider(RequestAnalyzerConfig config)
         {
@@ -238,7 +298,11 @@ public class TrinoRequestUser
         public TrinoRequestUserProvider(RequestAnalyzerConfig config, ClientCertificateUserResolver clientCertificateUserResolver)
         {
             userField = config.getTokenUserField();
+            userInfoUserField = config.getOauthTokenInfoUserField();
             this.clientCertificateUserResolver = clientCertificateUserResolver;
+            jweDecrypter = Optional.ofNullable(config.getOauthRefreshTokensSecretKey())
+                    .map(TrinoRequestUserProvider::createJweDecrypter);
+            userInfoTimeoutMillis = toIntExact(config.getOauthRequestTimeout().toMillis());
             if (config.getOauthTokenInfoUrl() != null) {
                 oauthUserInfoUrl = Optional.of(URI.create(config.getOauthTokenInfoUrl()));
                 userInfoCache = Optional.of(Caffeine.newBuilder()
@@ -255,18 +319,31 @@ public class TrinoRequestUser
         public TrinoRequestUser getInstance(ContainerRequestContext request, HttpServletRequest servletRequest)
         {
             try {
-                return new TrinoRequestUser(request, servletRequest, clientCertificateUserResolver, userField, userInfoCache);
+                return new TrinoRequestUser(request, servletRequest, clientCertificateUserResolver, userField, userInfoCache, jweDecrypter, userInfoUserField);
             }
             catch (UserMappingException e) {
                 throw new IllegalArgumentException(e.getMessage(), e);
             }
         }
 
+        private static JWEDecrypter createJweDecrypter(String base64Key)
+        {
+            try {
+                return new AESDecrypter(new SecretKeySpec(Base64.getDecoder().decode(base64Key), "AES"));
+            }
+            catch (KeyLengthException | IllegalArgumentException e) {
+                throw new IllegalArgumentException("requestAnalyzerConfig.oauthRefreshTokensSecretKey must be a base64 encoded 128, 192 or 256 bit key", e);
+            }
+        }
+
         private UserInfo getUserInfo(String token)
         {
             Request nimbusRequest = new UserInfoRequest(oauthUserInfoUrl.orElseThrow(), new BearerAccessToken(token));
+            HTTPRequest httpRequest = nimbusRequest.toHTTPRequest();
+            httpRequest.setConnectTimeout(userInfoTimeoutMillis);
+            httpRequest.setReadTimeout(userInfoTimeoutMillis);
             try {
-                UserInfoResponse userInfoResponse = parse(nimbusRequest.toHTTPRequest().send());
+                UserInfoResponse userInfoResponse = parse(httpRequest.send());
                 if (!userInfoResponse.indicatesSuccess()) {
                     log.error("Received bad response from userinfo endpoint: %s", userInfoResponse.toErrorResponse().getErrorObject());
                     return null;
@@ -274,7 +351,7 @@ public class TrinoRequestUser
                 return userInfoResponse.toSuccessResponse().getUserInfo();
             }
             catch (IOException ex) {
-                log.debug("Call to access token endpoint failed: %s", ex.getMessage());
+                log.warn("Request to userinfo endpoint %s failed: %s", oauthUserInfoUrl.orElseThrow(), ex);
             }
             catch (ParseException e) {
                 throw new RuntimeException(e);
@@ -297,26 +374,11 @@ public class TrinoRequestUser
         }
 
         @Override
-        public void serialize(Optional<UserInfo> userInfo, JsonGenerator jsonGenerator, SerializerProvider serializerProvider)
-                throws IOException
+        public void serialize(Optional<UserInfo> userInfo, JsonGenerator jsonGenerator, SerializationContext context)
         {
             userInfo.ifPresentOrElse(
-                    u -> {
-                        try {
-                            jsonGenerator.writeString(u.toJSONString());
-                        }
-                        catch (IOException e) {
-                            log.error(e, "Error serializing userInfo");
-                        }
-                    },
-                    () -> {
-                        try {
-                            jsonGenerator.writeNull();
-                        }
-                        catch (IOException e) {
-                            log.error(e, "Error writing null for absent userInfo");
-                        }
-                    });
+                    u -> jsonGenerator.writeString(u.toJSONString()),
+                    jsonGenerator::writeNull);
         }
     }
 }

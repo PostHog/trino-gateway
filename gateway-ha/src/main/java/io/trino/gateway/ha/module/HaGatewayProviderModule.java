@@ -21,6 +21,7 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.multibindings.OptionalBinder;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.server.HttpServer;
+import io.airlift.log.Logger;
 import io.trino.gateway.ha.clustermonitor.ActiveClusterMonitor;
 import io.trino.gateway.ha.clustermonitor.ClusterStatsHttpMonitor;
 import io.trino.gateway.ha.clustermonitor.ClusterStatsInfoApiMonitor;
@@ -44,23 +45,32 @@ import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.OAuth2GatewayCookieConfigurationPropertiesProvider;
 import io.trino.gateway.ha.config.RoutingRulesConfiguration;
 import io.trino.gateway.ha.config.RulesExternalConfiguration;
+import io.trino.gateway.ha.config.RulesType;
+import io.trino.gateway.ha.config.WriteBufferConfiguration;
 import io.trino.gateway.ha.persistence.GatewayDataSource;
 import io.trino.gateway.ha.persistence.JdbcConnectionManager;
 import io.trino.gateway.ha.persistence.RecordAndAnnotatedConstructorMapper;
 import io.trino.gateway.ha.router.BackendStateManager;
+import io.trino.gateway.ha.router.DatabaseRoutingRulesStore;
+import io.trino.gateway.ha.router.FileRoutingRulesStore;
 import io.trino.gateway.ha.router.ForRouter;
 import io.trino.gateway.ha.router.GatewayBackendManager;
 import io.trino.gateway.ha.router.HaGatewayManager;
 import io.trino.gateway.ha.router.HaOAuth2RoutingStore;
 import io.trino.gateway.ha.router.HaQueryHistoryManager;
 import io.trino.gateway.ha.router.HostnameRoutingGroupSelector;
+import io.trino.gateway.ha.router.OAuth2RoutingStats;
 import io.trino.gateway.ha.router.OAuth2RoutingStore;
 import io.trino.gateway.ha.router.PathFilter;
 import io.trino.gateway.ha.router.QueryHistoryManager;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.RoutingRulesEngine;
+import io.trino.gateway.ha.router.RoutingRulesStore;
+import io.trino.gateway.ha.router.RulesEngineRoutingGroupSelector;
 import io.trino.gateway.ha.security.AuthorizationManager;
 import io.trino.gateway.ha.security.LbAuthorizer;
 import io.trino.gateway.ha.security.LbFormAuthManager;
+import io.trino.gateway.ha.security.LbJwtManager;
 import io.trino.gateway.ha.security.LbOAuthManager;
 import io.trino.gateway.ha.security.NoopAuthorizer;
 import io.trino.gateway.ha.security.NoopFilter;
@@ -71,16 +81,23 @@ import io.trino.gateway.ha.transaction.TransactionAwarenessService;
 import jakarta.ws.rs.container.ContainerRequestFilter;
 import org.jdbi.v3.core.Jdbi;
 import org.jdbi.v3.sqlobject.SqlObjectPlugin;
+import org.weakref.jmx.MBeanExporter;
+
+import java.util.Optional;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.INFO_API;
 import static io.trino.gateway.ha.config.ClusterStatsMonitorType.NOOP;
+import static io.trino.gateway.ha.config.RulesType.EXTERNAL;
 import static java.util.Objects.requireNonNull;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class HaGatewayProviderModule
         extends AbstractModule
 {
+    private static final Logger log = Logger.get(HaGatewayProviderModule.class);
+
     private final HaGatewayConfiguration configuration;
 
     @Override
@@ -90,6 +107,8 @@ public class HaGatewayProviderModule
         binder().bind(GatewayBackendManager.class).to(HaGatewayManager.class).in(Scopes.SINGLETON);
         binder().bind(QueryHistoryManager.class).to(HaQueryHistoryManager.class).in(Scopes.SINGLETON);
         binder().bind(OAuth2RoutingStore.class).to(HaOAuth2RoutingStore.class).in(Scopes.SINGLETON);
+        binder().bind(OAuth2RoutingStats.class).in(Scopes.SINGLETON);
+        newExporter(binder()).export(OAuth2RoutingStats.class).withGeneratedName();
         binder().bind(BackendStateManager.class).in(Scopes.SINGLETON);
         binder().bind(JdbcConnectionManager.class).in(Scopes.SINGLETON);
         binder().bind(GatewayDataSource.class).in(Scopes.SINGLETON);
@@ -152,6 +171,18 @@ public class HaGatewayProviderModule
 
     @Provides
     @Singleton
+    public RoutingRulesStore getRoutingRulesStore(JdbcConnectionManager connectionManager)
+    {
+        RoutingRulesConfiguration routingRulesConfig = configuration.getRoutingRules();
+        if (routingRulesConfig.getRulesType() == RulesType.DATABASE) {
+            return new DatabaseRoutingRulesStore(connectionManager);
+        }
+        // Default to file-based storage (includes FILE and EXTERNAL types)
+        return new FileRoutingRulesStore(routingRulesConfig.getRulesConfigPath());
+    }
+
+    @Provides
+    @Singleton
     public static Authorizer getAuthorizer(HaGatewayConfiguration configuration)
     {
         AuthorizationConfiguration authorizationConfig = configuration.getAuthorization();
@@ -182,7 +213,82 @@ public class HaGatewayProviderModule
 
     @Provides
     @Singleton
-    public static RoutingGroupSelector getRoutingGroupSelector(@ForRouter HttpClient httpClient, HaGatewayConfiguration configuration)
+    public static LbJwtManager getJwtAuthentication(HaGatewayConfiguration config)
+    {
+        AuthenticationConfiguration authenticationConfiguration = config.getAuthentication();
+        if (authenticationConfiguration != null && authenticationConfiguration.getJwt() != null) {
+            return new LbJwtManager(authenticationConfiguration.getJwt(), config.getPagePermissions());
+        }
+        return null;
+    }
+
+    /// The selector for FILE and DATABASE routing rules, or empty when routing by header or by an EXTERNAL service.
+    @Provides
+    @Singleton
+    public static Optional<RulesEngineRoutingGroupSelector> getRulesEngineRoutingGroupSelector(
+            HaGatewayConfiguration configuration,
+            RoutingRulesStore routingRulesStore,
+            MBeanExporter exporter)
+    {
+        if (configuration.getTransactionAwareness().isEnabled()) {
+            return Optional.empty();
+        }
+        RoutingRulesConfiguration routingRulesConfig = configuration.getRoutingRules();
+        if (!routingRulesConfig.isRulesEngineEnabled() || routingRulesConfig.getRulesType() == EXTERNAL) {
+            return Optional.empty();
+        }
+        RulesEngineRoutingGroupSelector selector = new RulesEngineRoutingGroupSelector(
+                routingRulesStore,
+                routingRulesConfig.getRulesRefreshPeriod(),
+                routingRulesConfig.isFailOnInvalidRule(),
+                configuration.getRequestAnalyzerConfig());
+        selector.start();
+        exporter.exportWithGeneratedName(selector, RulesEngineRoutingGroupSelector.class);
+        return Optional.of(selector);
+    }
+
+    @Provides
+    @Singleton
+    public static RoutingRulesEngine getRoutingRulesEngine(Optional<RulesEngineRoutingGroupSelector> rulesEngineSelector)
+    {
+        return rulesEngineSelector.isPresent() ? rulesEngineSelector.get() : RoutingRulesEngine.NO_OP;
+    }
+
+    @Provides
+    @Singleton
+    public static RoutingGroupSelector getRoutingGroupSelector(
+            @ForRouter HttpClient httpClient,
+            HaGatewayConfiguration configuration,
+            Optional<RulesEngineRoutingGroupSelector> rulesEngineSelector)
+    {
+        if (configuration.getTransactionAwareness().isEnabled()) {
+            return new HostnameRoutingGroupSelector(configuration.getRouting());
+        }
+        if (rulesEngineSelector.isPresent()) {
+            return rulesEngineSelector.get();
+        }
+        RoutingRulesConfiguration routingRulesConfig = configuration.getRoutingRules();
+        if (routingRulesConfig.isRulesEngineEnabled() && routingRulesConfig.getRulesType() == EXTERNAL) {
+            try {
+                RulesExternalConfiguration rulesExternalConfiguration = routingRulesConfig.getRulesExternalConfiguration();
+                return RoutingGroupSelector.byRoutingExternal(httpClient, rulesExternalConfiguration, configuration.getRequestAnalyzerConfig());
+            }
+            catch (Exception e) {
+                log.error(e, "Failed to initialize %s routing rules, falling back to the %s header", EXTERNAL, RoutingGroupSelector.ROUTING_GROUP_HEADER);
+            }
+        }
+        return RoutingGroupSelector.byRoutingGroupHeader();
+    }
+
+    public static RoutingGroupSelector getRoutingGroupSelector(HaGatewayConfiguration configuration)
+    {
+        if (!configuration.getTransactionAwareness().isEnabled()) {
+            throw new IllegalArgumentException("The upstream selector requires a router HTTP client");
+        }
+        return getRoutingGroupSelector(null, configuration, Optional.empty());
+    }
+
+    public static RoutingGroupSelector getRoutingGroupSelector(HttpClient httpClient, HaGatewayConfiguration configuration)
     {
         if (configuration.getTransactionAwareness().isEnabled()) {
             return new HostnameRoutingGroupSelector(configuration.getRouting());
@@ -199,21 +305,14 @@ public class HaGatewayProviderModule
                         RulesExternalConfiguration rulesExternalConfiguration = routingRulesConfig.getRulesExternalConfiguration();
                         yield RoutingGroupSelector.byRoutingExternal(httpClient, rulesExternalConfiguration, configuration.getRequestAnalyzerConfig());
                     }
+                    case DATABASE -> RoutingGroupSelector.byRoutingGroupHeader();
                 };
             }
             catch (Exception e) {
-                return RoutingGroupSelector.byRoutingGroupHeader();
+                log.error(e, "Failed to initialize %s routing rules, falling back to the %s header", routingRulesConfig.getRulesType(), RoutingGroupSelector.ROUTING_GROUP_HEADER);
             }
         }
         return RoutingGroupSelector.byRoutingGroupHeader();
-    }
-
-    public static RoutingGroupSelector getRoutingGroupSelector(HaGatewayConfiguration configuration)
-    {
-        if (!configuration.getTransactionAwareness().isEnabled()) {
-            throw new IllegalArgumentException("The upstream selector requires a router HTTP client");
-        }
-        return getRoutingGroupSelector(null, configuration);
     }
 
     @Provides
@@ -225,6 +324,13 @@ public class HaGatewayProviderModule
                 configuration.getMonitor(),
                 configuration.getRouting().isLoadAwarePooledRoutingEnabled(),
                 configuration.getRouting().isOrgAffinityPooledRoutingEnabled());
+    }
+
+    @Provides
+    @Singleton
+    public static WriteBufferConfiguration getWriteBufferConfiguration(HaGatewayConfiguration configuration)
+    {
+        return configuration.getWriteBuffer();
     }
 
     @Provides
