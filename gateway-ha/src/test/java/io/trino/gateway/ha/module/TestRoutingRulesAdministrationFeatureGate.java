@@ -15,6 +15,7 @@ package io.trino.gateway.ha.module;
 
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.domain.RoutingRule;
+import io.trino.gateway.ha.domain.request.DeleteRoutingRuleRequest;
 import io.trino.gateway.ha.resource.GatewayWebAppResource;
 import io.trino.gateway.ha.router.BackendStateManager;
 import io.trino.gateway.ha.router.GatewayBackendManager;
@@ -40,7 +41,10 @@ class TestRoutingRulesAdministrationFeatureGate
         RoutingRulesManager rules = mock(RoutingRulesManager.class);
         GatewayWebAppResource resource = resource(configuration, rules);
         assertThat(resource.getRoutingRules().getStatus()).isEqualTo(204);
+        assertThat(resource.getRoutingRulesLoadError().getStatus()).isEqualTo(204);
         assertThat(resource.updateRoutingRules(mock(RoutingRule.class)).getStatus()).isEqualTo(409);
+        assertThat(resource.createRoutingRule(mock(RoutingRule.class)).getStatus()).isEqualTo(409);
+        assertThat(resource.deleteRoutingRule(new DeleteRoutingRuleRequest("rule")).getStatus()).isEqualTo(409);
         verifyNoInteractions(rules);
     }
 

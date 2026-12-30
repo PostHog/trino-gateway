@@ -78,7 +78,10 @@ public class FormAuthConfiguration
     @Deprecated
     public void setTokenExpiration(Duration tokenExpiration)
     {
-        setSessionTimeout(tokenExpiration);
+        requireNonNull(tokenExpiration, "tokenExpiration is null");
+        // Keeps accepting the values it always did, which can be below the sessionTimeout minimum
+        checkArgument(tokenExpiration.toMillis() > 0, "tokenExpiration must be positive");
+        this.sessionTimeout = tokenExpiration;
     }
 
     public boolean isBasicAuthEnabled()

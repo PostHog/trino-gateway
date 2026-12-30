@@ -22,6 +22,7 @@ import io.trino.gateway.ha.domain.TableData;
 import io.trino.gateway.ha.domain.request.QueryHistoryRequest;
 import io.trino.gateway.ha.domain.response.DistributionResponse;
 import io.trino.gateway.ha.persistence.GatewayDatabase;
+import io.trino.gateway.ha.persistence.GatewayDatabase.PhaseDeadlineExpiredException;
 import io.trino.gateway.ha.persistence.dao.QueryHistory;
 import io.trino.gateway.ha.persistence.dao.QueryHistoryDao;
 import jakarta.annotation.PreDestroy;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +51,9 @@ public class HaQueryHistoryManager
     private static final int FIRST_PAGE_NO = 1;
     private static final String TRUNCATION_MARKER = "\n-- [truncated by trino-gateway: %d of %d chars]";
     private static final Logger log = Logger.get(HaQueryHistoryManager.class);
+    // Statement timeout or phase deadline, lock timeout, serialization failure, deadlock, and server shutdown
+    // or startup. The write did not happen, and can succeed later.
+    private static final Set<String> TRANSIENT_SQL_STATES = Set.of("57014", "55P03", "40001", "40P01", "57P01", "57P03");
 
     private final QueryHistoryDao dao;
     private final boolean isOracleBackend;
@@ -118,7 +123,7 @@ public class HaQueryHistoryManager
             insertHistory(truncatedDetail);
         }
         catch (RuntimeException e) {
-            if (isConnectionIssue(e) && writeBuffer != null) {
+            if (isDatabaseUnavailable(e) && writeBuffer != null) {
                 bufferEntry(truncatedDetail);
                 log.warn(e, "DB unavailable; buffered query_history entry. queryId=%s, bufferSize=%s", truncatedDetail.getQueryId(), writeBuffer.size());
             }
@@ -262,19 +267,19 @@ public class HaQueryHistoryManager
         return (pageNo - FIRST_PAGE_NO) * pageSize;
     }
 
-    private static boolean isConnectionIssue(Throwable t)
+    private static boolean isDatabaseUnavailable(Throwable t)
     {
         // SQL State codes starting with "08" indicate connection exceptions per ANSI/ISO SQL standard.
         // See: https://en.wikipedia.org/wiki/SQLSTATE
         // Examples: 08000 (connection exception), 08001 (cannot establish connection),
         //           08003 (connection does not exist), 08006 (connection failure), etc.
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
-            if (cur instanceof ConnectionException) {
+            if (cur instanceof ConnectionException || cur instanceof PhaseDeadlineExpiredException) {
                 return true;
             }
             if (cur instanceof SQLException sql) {
                 String sqlState = sql.getSQLState();
-                if (sqlState != null && sqlState.startsWith("08")) {
+                if (sqlState != null && (sqlState.startsWith("08") || TRANSIENT_SQL_STATES.contains(sqlState))) {
                     return true;
                 }
             }
@@ -294,7 +299,7 @@ public class HaQueryHistoryManager
                 insertHistory(queryDetail);
             }
             catch (RuntimeException e) {
-                if (isConnectionIssue(e)) {
+                if (isDatabaseUnavailable(e)) {
                     // Keep the entry at the head and retry on the next flush
                     throw e;
                 }

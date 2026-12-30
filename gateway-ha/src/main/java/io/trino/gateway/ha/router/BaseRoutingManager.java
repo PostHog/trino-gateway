@@ -106,15 +106,6 @@ public abstract class BaseRoutingManager
     }
 
     @Override
-    public boolean isBackendActiveAndHealthy(String backendUrl)
-    {
-        String target = schemeAndAuthority(backendUrl);
-        return gatewayBackendManager.getAllActiveBackends().stream()
-                .filter(backend -> schemeAndAuthority(backend.getProxyTo()).equals(target))
-                .anyMatch(backend -> isBackendHealthy(backend.getName()));
-    }
-
-    @Override
     public boolean isBackendActive(String backendUrl)
     {
         // The OAuth2 pin is a scheme://authority string: the proxy target without any path

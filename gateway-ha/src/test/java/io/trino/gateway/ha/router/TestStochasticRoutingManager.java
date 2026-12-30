@@ -88,62 +88,6 @@ final class TestStochasticRoutingManager
     }
 
     @Test
-    void testIsBackendActiveAndHealthy()
-    {
-        ProxyBackendConfiguration healthy = new ProxyBackendConfiguration();
-        healthy.setActive(true);
-        healthy.setRoutingGroup("oauth-health-group");
-        healthy.setName("oauth-health-healthy");
-        healthy.setProxyTo("http://oauth-health-healthy:8080");
-        healthy.setExternalUrl("https://ext.example");
-        backendManager.addBackend(healthy);
-        haRoutingManager.updateBackEndHealth(healthy.getName(), TrinoStatus.HEALTHY);
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://oauth-health-healthy:8080")).isTrue();
-
-        // Unhealthy -> not available (the client must re-auth).
-        haRoutingManager.updateBackEndHealth(healthy.getName(), TrinoStatus.UNHEALTHY);
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://oauth-health-healthy:8080")).isFalse();
-
-        // Configured but inactive -> not available.
-        ProxyBackendConfiguration inactive = new ProxyBackendConfiguration();
-        inactive.setActive(false);
-        inactive.setRoutingGroup("oauth-health-group");
-        inactive.setName("oauth-health-inactive");
-        inactive.setProxyTo("http://oauth-health-inactive:8080");
-        inactive.setExternalUrl("https://ext.example");
-        backendManager.addBackend(inactive);
-        haRoutingManager.updateBackEndHealth(inactive.getName(), TrinoStatus.HEALTHY);
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://oauth-health-inactive:8080")).isFalse();
-
-        // Unknown / removed backend -> not available.
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://does-not-exist:8080")).isFalse();
-
-        // A proxyTo carrying a base path still matches its scheme://authority pin (the pin is the
-        // proxy target without a path), so sticky OAuth2 routing is not defeated by a path-prefixed
-        // backend URL.
-        ProxyBackendConfiguration pathPrefixed = new ProxyBackendConfiguration();
-        pathPrefixed.setActive(true);
-        pathPrefixed.setRoutingGroup("oauth-health-group");
-        pathPrefixed.setName("oauth-health-path");
-        pathPrefixed.setProxyTo("http://oauth-health-path:8080/gateway");
-        pathPrefixed.setExternalUrl("https://ext.example");
-        backendManager.addBackend(pathPrefixed);
-        haRoutingManager.updateBackEndHealth(pathPrefixed.getName(), TrinoStatus.HEALTHY);
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://oauth-health-path:8080")).isTrue();
-
-        // A mixed-case proxyTo matches a lower-cased pin: host comparison is case-insensitive.
-        ProxyBackendConfiguration mixedCase = new ProxyBackendConfiguration();
-        mixedCase.setActive(true);
-        mixedCase.setRoutingGroup("oauth-health-group");
-        mixedCase.setName("oauth-health-mixed");
-        mixedCase.setProxyTo("http://OAuth-Health-Mixed:8080");
-        mixedCase.setExternalUrl("https://ext.example");
-        backendManager.addBackend(mixedCase);
-        haRoutingManager.updateBackEndHealth(mixedCase.getName(), TrinoStatus.HEALTHY);
-        assertThat(haRoutingManager.isBackendActiveAndHealthy("http://oauth-health-mixed:8080")).isTrue();
-    }
-
-    @Test
     void testUnavailableGroupFallbackDisabledRejectsGroupWithoutBackends()
     {
         RoutingConfiguration noFallbackConfig = new RoutingConfiguration();

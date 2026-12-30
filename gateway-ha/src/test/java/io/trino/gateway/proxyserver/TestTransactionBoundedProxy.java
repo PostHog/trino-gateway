@@ -248,6 +248,26 @@ class TestTransactionBoundedProxy
         awaitAvailable();
     }
 
+    @Test
+    void auxiliarySpooledRequestIsBufferedAndReportsAnUncertainOutcome()
+    {
+        // Auxiliary requests hold no lease, but still go through the bounded response handling
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getRequestURI()).thenReturn("/v1/spooled/download/token");
+        when(request.getProtocol()).thenReturn("HTTP/1.1");
+        when(request.getHeaderNames()).thenReturn(java.util.Collections.emptyEnumeration());
+        AsyncResponse client = mock(AsyncResponse.class);
+        handler.getRequest(request, client, new io.trino.gateway.ha.handler.schema.RoutingDestination(
+                "group", BACKEND.url(), java.net.URI.create(BACKEND.url() + "/v1/spooled/download/token"), BACKEND.url()));
+        verify(proxy, never()).executeStreaming(any());
+        raw.setException(new IllegalStateException("synthetic connection loss"));
+        ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+        verify(client, timeout(5000)).resume(failure.capture());
+        assertThat(((jakarta.ws.rs.WebApplicationException) failure.getValue()).getResponse().getEntity())
+                .isEqualTo("Backend request outcome is uncertain; the request was not reassigned");
+    }
+
     private static void recycle(HttpServletRequest original)
     {
         doAnswer(_ -> { throw new IllegalStateException("Recycled servlet attributes"); }).when(original).getAttribute(anyString());

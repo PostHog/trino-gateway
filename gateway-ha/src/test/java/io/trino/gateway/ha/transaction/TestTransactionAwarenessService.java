@@ -363,6 +363,7 @@ class TestTransactionAwarenessService
     {
         HttpServletRequest request = admitted("GET", "/v1/query/" + QUERY, QUERY, null);
         expectStatus(502, () -> service.recordResponse(request, response(200, "{\"queryId\":\"20260909_120000_00002_abcde\"}")));
+        expectStatus(502, () -> service.recordResponse(request, response(200, "{\"queryId\":{}}")));
         verifyNoInteractions(store);
     }
 

@@ -1347,7 +1347,7 @@ class TestPooledRouting
     private void publishStats(List<ClusterStats> stats)
     {
         stats.forEach(sample -> when(routingManager.getClusterStats(sample.clusterId())).thenReturn(Optional.of(sample)));
-        service.observe(stats);
+        service.observeCycle(stats);
     }
 
     private void stats(String instanceId, int queued, int running, long reservedBytes, long maxBytes)

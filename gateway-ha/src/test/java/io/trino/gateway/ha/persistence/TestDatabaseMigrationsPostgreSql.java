@@ -117,20 +117,21 @@ final class TestDatabaseMigrationsPostgreSql
 
     private void verifyMigratedHistory()
     {
+        // The script names must be the current ones too: an older build looks for the legacy names and would move those rows back
         List<String> migrations = jdbi.withHandle(handle -> handle.createQuery(
-                        "SELECT version || ':' || regexp_replace(script, '^V[0-9]+__', '') FROM flyway_schema_history WHERE type = 'SQL' AND version IS NOT NULL ORDER BY CAST(version AS INT)")
+                        "SELECT version || ':' || script FROM flyway_schema_history WHERE type = 'SQL' AND version IS NOT NULL ORDER BY CAST(version AS INT)")
                 .mapTo(String.class).list());
         List<String> expected = new ArrayList<>(List.of(
-                "1:create_schema.sql",
-                "2:add_routingGroup_to_query_history.sql",
-                "3:add_externalUrl_to_query_history.sql",
-                "4:update_query_text_column_type.sql",
-                "5:add_oauth2_routing.sql",
-                "6:add_tags_to_gateway_backend.sql",
-                "7:add_user_created_index_to_query_history.sql",
-                "8:create_routing_rules_table.sql"));
+                "1:V1__create_schema.sql",
+                "2:V2__add_routingGroup_to_query_history.sql",
+                "3:V3__add_externalUrl_to_query_history.sql",
+                "4:V4__update_query_text_column_type.sql",
+                "5:V5__add_oauth2_routing.sql",
+                "6:V6__add_tags_to_gateway_backend.sql",
+                "7:V7__add_user_created_index_to_query_history.sql",
+                "8:V8__create_routing_rules_table.sql"));
         for (int i = 0; i < FORK_MIGRATIONS.size(); i++) {
-            expected.add("%s:%s.sql".formatted(FIRST_FORK_VERSION + i, FORK_MIGRATIONS.get(i)));
+            expected.add("%1$s:V%1$s__%2$s.sql".formatted(FIRST_FORK_VERSION + i, FORK_MIGRATIONS.get(i)));
         }
         assertThat(migrations).containsExactlyElementsOf(expected);
     }

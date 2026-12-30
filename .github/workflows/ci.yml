@@ -143,7 +143,6 @@ jobs:
           TX_STORE_TEST_USERNAME: postgres
         run: >-
           ./mvnw -B -ntp -pl gateway-ha -am test
-          -Dskip.installnodepnpm -Dskip.pnpm
           '-Dtest=TestTransaction*,TestStrictProxyResponseHandler,TestDatabaseDeadline,TestJdbcConnectionManager,TestMigrateFromEnvironment'
           -Dsurefire.failIfNoSpecifiedTests=false
       - name: Protocol and network fault fixture self-tests
@@ -151,7 +150,7 @@ jobs:
         run: python3 -m unittest -v test_run_contracts test_fake_trino test_network_fault_proxy test_load_open_loop test_load_executor_setup test_load_client_cpu test_load_error_categories test_load_multiprocess test_load_aggregate test_database_metrics test_protocol_tls test_fault_recovery
       - name: Multi-process hostname pool HTTP contracts
         run: |
-          ./mvnw -B -ntp -pl gateway-ha dependency:build-classpath -Dmdep.outputFile=/tmp/gateway-pool-classpath
+          ./mvnw -B -ntp -pl gateway-ha -am -DskipTests test-compile dependency:build-classpath -Dmdep.outputFile=/tmp/gateway-pool-classpath
           export GATEWAY_TEST_CLASSPATH="$PWD/gateway-ha/target/classes:$(cat /tmp/gateway-pool-classpath)"
           export GATEWAY_TEST_JAVA="$JAVA_HOME/bin/java"
           export GATEWAY_TEST_PG_BIN="$(pg_config --bindir)"

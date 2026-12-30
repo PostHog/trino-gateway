@@ -135,11 +135,12 @@ Gateway instance, and are cleaned up automatically; see
 `dataStore.oauth2RoutingRetention` (20 minutes by default) to change how long
 a pin is kept.
 
-A pin is dropped, and the client is forced to re-authenticate, when its
-coordinator is deactivated, removed or unhealthy, since no other coordinator
-can finish the handshake. In pooled mode, this applies when the pinned member
-becomes unavailable, and an exchange with an unknown id is also forced to
-re-authenticate.
+A pin is dropped, and the client is forced to re-authenticate, only when its
+coordinator is deactivated or removed. In pooled mode, a pin is also dropped
+when the pinned member becomes unavailable, and an exchange with an unknown id
+is forced to re-authenticate. Otherwise the request goes to the pinned
+coordinator whatever its health status, since no other coordinator can finish
+the handshake.
 
 Trino Gateway keeps these ids out of its own log lines, but the HTTP request
 log records the raw request path and query, including the `authId`, the

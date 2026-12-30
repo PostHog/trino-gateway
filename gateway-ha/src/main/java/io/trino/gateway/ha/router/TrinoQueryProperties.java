@@ -569,7 +569,7 @@ public class TrinoQueryProperties
             for (String preparedStatement : HEADER_ENTRY_SPLITTER.split(headers.nextElement())) {
                 List<String> nameValue = HEADER_NAME_VALUE_SPLITTER.splitToList(preparedStatement);
                 if (nameValue.size() != 2) {
-                    throw new RequestParsingException("preparedStatement must be formatted as name=value, but is %s".formatted(preparedStatement));
+                    throw new RequestParsingException("preparedStatement must be formatted as name=value");
                 }
                 // The header value is URL encoded, so "$zstd:" arrives as "%24zstd%3A". Decoding must happen
                 // in this order, matching io.trino.server.HttpRequestSessionContextFactory, or the prefix never matches.

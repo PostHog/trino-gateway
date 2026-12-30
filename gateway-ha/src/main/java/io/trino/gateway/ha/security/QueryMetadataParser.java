@@ -29,6 +29,7 @@ import org.glassfish.jersey.server.ContainerRequest;
 
 import java.io.IOException;
 
+import static com.google.common.base.Throwables.getStackTraceAsString;
 import static io.trino.gateway.ha.handler.HttpUtils.TRINO_QUERY_PROPERTIES;
 import static io.trino.gateway.ha.handler.QueryTextRedaction.REDACTED_STATEMENT;
 import static io.trino.gateway.ha.handler.QueryTextRedaction.mayDefineCatalogProperties;
@@ -76,15 +77,15 @@ public class QueryMetadataParser
             queryProps = new TrinoQueryProperties(requestContext, isClientsUseV2Format, maxBodySize);
         }
         catch (Exception ex) {
-            String queryText = getQueryTextForLogging(requestContext);
-            if (mayDefineCatalogProperties(queryText)) {
-                // The text, and the parser's message quoting it, can hold a catalog's credentials
+            String queryText = getQueryText(requestContext);
+            // The text, and an exception quoting it or a prepared statement header, can hold a catalog's credentials
+            if (mayDefineCatalogProperties(queryText) || mayDefineCatalogProperties(getStackTraceAsString(ex))) {
                 log.warn("Failed to parse query properties for query text: [%s]. Using empty properties.", REDACTED_STATEMENT);
             }
             else {
                 log.warn(ex,
                         "Failed to parse query properties for query text: [%s]. Error: %s. Using empty properties.",
-                        queryText,
+                        truncateForLogging(queryText),
                         ex.getMessage());
             }
             queryProps = new TrinoQueryProperties();
@@ -93,7 +94,12 @@ public class QueryMetadataParser
         requestContext.setProperty(TRINO_QUERY_PROPERTIES, queryProps);
     }
 
-    private String getQueryTextForLogging(ContainerRequestContext requestContext)
+    private static String truncateForLogging(String queryText)
+    {
+        return queryText.length() > MAX_QUERY_TEXT_LOG_LENGTH ? queryText.substring(0, MAX_QUERY_TEXT_LOG_LENGTH) + "..." : queryText;
+    }
+
+    private static String getQueryText(ContainerRequestContext requestContext)
     {
         try {
             ContainerRequest jerseyRequest = (ContainerRequest) requestContext;
@@ -102,10 +108,6 @@ public class QueryMetadataParser
             if (body == null || body.isEmpty()) {
                 return "<empty>";
             }
-            else if (body.length() > MAX_QUERY_TEXT_LOG_LENGTH) {
-                return body.substring(0, MAX_QUERY_TEXT_LOG_LENGTH) + "...";
-            }
-
             return body;
         }
 

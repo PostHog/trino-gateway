@@ -144,6 +144,21 @@ public final class OAuth2RoutingUtils
                 .map(OAuth2RoutingUtils::pinKeyForAuthIdHash);
     }
 
+    /// Whether a request without a pin key still belongs to a token-exchange handshake: it names an id,
+    /// but not one that Trino mints. A callback without a `handler_state` claim is not part of one.
+    public static boolean isUnrecognizedHandshake(String path, String queryString)
+    {
+        if (isNullOrEmpty(path)) {
+            return false;
+        }
+        if (path.startsWith(OAUTH2_TOKEN_PATH_PREFIX)) {
+            return pinKeyFromRequestPath(path).isEmpty();
+        }
+        return path.startsWith(OAUTH2_CALLBACK_PATH)
+                && stateParam(queryString).flatMap(OAuth2RoutingUtils::handlerStateClaim).isPresent()
+                && pinKeyFromCallback(path, queryString).isEmpty();
+    }
+
     /// The pin-store lookup/write key for a `401` token-exchange challenge, derived from the
     /// `authId` in `x_token_server`. Empty if `wwwAuthenticate` is not such a
     /// challenge, or its `authId` is not a valid UUID. `x_redirect_server` is not used,

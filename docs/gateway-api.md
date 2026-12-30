@@ -158,12 +158,13 @@ This endpoint is part of the `/webapp` endpoint family and requires the
 `ADMIN` role.
 
 The API can be used to programmatically update the routing rules. Rule are
-updated based on the rule name. Storage of the rules must use a writeable file
-and the configuration 'rulesType: FILE'.
+updated based on the rule name. It works for the `rulesType` values `FILE` and
+`DATABASE`. See [Routing rules](routing-rules.md)
+for the endpoints that create and delete rules.
 
-For this feature to work with multiple replicas of the Trino Gateway, you must
-provide a shared storage that supports file locking for the routing rules file.
-If multiple replicas are used with local storage, then rules get out of
+With `rulesType: FILE`, the rules file must be writeable. For this feature to
+work with multiple replicas of the Trino Gateway, you must provide a shared
+storage that supports file locking for the routing rules file. If multiple replicas are used with local storage, then rules get out of
 sync when updated.
 
 ```shell

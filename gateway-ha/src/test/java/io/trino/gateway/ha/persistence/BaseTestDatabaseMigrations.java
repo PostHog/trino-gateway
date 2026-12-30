@@ -86,6 +86,27 @@ public abstract class BaseTestDatabaseMigrations
         dropAllTables();
     }
 
+    @Test
+    public void testLegacyOAuth2RoutingTableIsConverted()
+    {
+        DataStoreConfiguration config = dataStoreConfiguration();
+        FlywayMigration.migrate(config);
+        try {
+            jdbi.useHandle(handle -> {
+                handle.execute("ALTER TABLE oauth2_routing RENAME COLUMN pin_key TO oauth_id");
+                handle.execute("INSERT INTO oauth2_routing (oauth_id, backend_url, created) VALUES ('raw-id', 'http://trino', 1)");
+            });
+            FlywayMigration.migrate(config);
+            verifyGatewaySchema();
+            jdbi.useHandle(handle -> handle.execute("INSERT INTO oauth2_routing (pin_key, backend_url, created) VALUES ('" + "a".repeat(64) + "', 'http://trino', 1)"));
+            FlywayMigration.migrate(config);
+            verifyResultSetCount("SELECT pin_key FROM oauth2_routing", 1);
+        }
+        finally {
+            dropAllTables();
+        }
+    }
+
     protected void verifyGatewaySchema()
     {
         verifyResultSetCount("SELECT name FROM gateway_backend", 0);

@@ -20,6 +20,7 @@ import io.trino.gateway.ha.domain.TableData;
 import io.trino.gateway.ha.domain.request.QueryHistoryRequest;
 import io.trino.gateway.ha.domain.response.DistributionResponse;
 import io.trino.gateway.ha.persistence.FlywayMigration;
+import io.trino.gateway.ha.persistence.GatewayDatabase.PhaseDeadlineExpiredException;
 import io.trino.gateway.ha.persistence.JdbcConnectionManager;
 import io.trino.gateway.ha.persistence.dao.QueryHistoryDao;
 import org.jdbi.v3.core.ConnectionException;
@@ -49,6 +50,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -419,6 +422,30 @@ abstract class BaseTestQueryHistoryManager
         }
         finally {
             manager.stop();
+        }
+    }
+
+    @Test
+    void testBuffersOnDatabaseTimeout()
+    {
+        for (RuntimeException timeout : List.of(
+                new UnableToExecuteStatementException(new SQLException("timeout", "57014"), null),
+                new UnableToExecuteStatementException(new SQLException("timeout", "55P03"), null),
+                new PhaseDeadlineExpiredException())) {
+            QueryHistoryDao delegate = mock(QueryHistoryDao.class);
+            // A lock timeout is also retried within one attempt, so fail until the database recovers
+            doThrow(timeout).when(delegate).insertHistory(anyString(), anyString(), anyString(), anyString(), anyString(), anyLong(), anyString(), anyString());
+            HaQueryHistoryManager manager = createBufferingManager(delegate, config, new Duration(1, HOURS));
+            try {
+                manager.submitQueryDetail(createQueryDetail());
+                clearInvocations(delegate);
+                doNothing().when(delegate).insertHistory(anyString(), anyString(), anyString(), anyString(), anyString(), anyLong(), anyString(), anyString());
+                manager.stop();
+                verify(delegate, times(1)).insertHistory(anyString(), eq(SELECT_1), eq(BACKEND_URL), eq(USER), eq(SQL_WORKBENCH), anyLong(), anyString(), anyString());
+            }
+            finally {
+                manager.stop();
+            }
         }
     }
 

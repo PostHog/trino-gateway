@@ -47,6 +47,13 @@ public class PoolMonitoringScope
         this.backendStateManager = requireNonNull(backendStateManager, "backendStateManager is null");
     }
 
+    /// Pool members are registered with the legacy active flag off and it is never turned on, so with
+    /// the pooled lifecycle enabled that flag says nothing about whether a backend is in use.
+    public boolean checksInactiveBackends()
+    {
+        return pools.isEnabled();
+    }
+
     /// Returns the backends that should still be polled, releasing cached entries for the rest.
     /// With the pooled lifecycle disabled the input list is returned unchanged.
     public List<ProxyBackendConfiguration> monitored(List<ProxyBackendConfiguration> backends)

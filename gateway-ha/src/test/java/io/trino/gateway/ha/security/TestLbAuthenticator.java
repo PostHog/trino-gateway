@@ -335,6 +335,9 @@ final class TestLbAuthenticator
         // Token minted 2h ago with 1h TTL is now expired and must be rejected.
         assertThat(pastIssuer.getClaimsFromIdToken(token)).isEmpty();
 
+        // The deprecated key keeps accepting values below the sessionTimeout minimum
+        formAuthConfig.setTokenExpiration(Duration.valueOf("30s"));
+        assertThat(formAuthConfig.getSessionTimeout()).isEqualTo(Duration.valueOf("30s"));
         assertThatThrownBy(() -> formAuthConfig.setTokenExpiration(Duration.valueOf("0s")))
                 .isInstanceOf(IllegalArgumentException.class);
     }

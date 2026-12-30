@@ -20,6 +20,7 @@ import io.trino.gateway.ha.router.PathFilter;
 import io.trino.gateway.ha.router.TrinoQueryProperties;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.UriInfo;
 import org.glassfish.jersey.server.ContainerRequest;
 import org.glassfish.jersey.server.ExtendedUriInfo;
@@ -30,11 +31,17 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
+import static com.google.common.base.Throwables.getStackTraceAsString;
 import static io.trino.gateway.ha.handler.HttpUtils.TRINO_QUERY_PROPERTIES;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -204,5 +211,63 @@ final class TestQueryMetadataParser
         ArgumentCaptor<TrinoQueryProperties> captor = ArgumentCaptor.forClass(TrinoQueryProperties.class);
         verify(requestContext).setProperty(eq(TRINO_QUERY_PROPERTIES), captor.capture());
         verify((ContainerRequest) requestContext).bufferEntity();
+    }
+
+    @Test
+    void testCatalogPropertiesAreNotLogged()
+            throws Exception
+    {
+        String createCatalog = "CREATE CATALOG c USING postgresql WITH (\"connection-password\" = 'synthetic-secret')";
+        String header = "p=" + URLEncoder.encode(createCatalog, StandardCharsets.UTF_8);
+        // A repeated statement name fails with a message that quotes both statements
+        assertThat(logOf("SELECT 1", header, header)).contains("redacted").doesNotContain("synthetic-secret");
+        // CATALOG is past the part of the text that would be logged
+        String longComment = "CREATE /* synthetic-secret " + "x".repeat(200) + " */ CATALOG c USING postgresql";
+        assertThat(logOf(longComment, "p=SELECT+1", "p=SELECT+2")).contains("redacted").doesNotContain("synthetic-secret");
+    }
+
+    private String logOf(String query, String... preparedStatements)
+            throws Exception
+    {
+        ContainerRequest request = mock(ContainerRequest.class);
+        when(request.getMethod()).thenReturn("POST");
+        UriInfo uriInfo = mock(ExtendedUriInfo.class);
+        when(uriInfo.getRequestUri()).thenReturn(new URI("http://localhost" + HttpUtils.V1_STATEMENT_PATH));
+        doReturn(uriInfo).when(request).getUriInfo();
+        when(request.getMediaType()).thenReturn(new MediaType("text", "plain", "UTF-8"));
+        when(request.getEntityStream()).thenReturn(new ByteArrayInputStream(query.getBytes(StandardCharsets.UTF_8)));
+        when(request.hasEntity()).thenReturn(true);
+        when(request.readEntity(String.class)).thenReturn(query);
+        MultivaluedHashMap<String, String> headers = new MultivaluedHashMap<>();
+        headers.addAll("X-Trino-Prepared-Statement", preparedStatements);
+        when(request.getHeaders()).thenReturn(headers);
+
+        StringBuilder log = new StringBuilder();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord entry)
+            {
+                log.append(entry.getMessage());
+                if (entry.getThrown() != null) {
+                    log.append(getStackTraceAsString(entry.getThrown()));
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(QueryMetadataParser.class.getName());
+        logger.addHandler(handler);
+        try {
+            filter.filter(request);
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        return log.toString();
     }
 }

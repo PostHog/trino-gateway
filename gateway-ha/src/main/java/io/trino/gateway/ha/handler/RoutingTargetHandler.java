@@ -106,7 +106,7 @@ public class RoutingTargetHandler
                     throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));
                 }
             }
-            else if (request.getRequestURI().startsWith(OAuth2RoutingUtils.OAUTH2_TOKEN_PATH_PREFIX)) {
+            else if (OAuth2RoutingUtils.isUnrecognizedHandshake(request.getRequestURI(), request.getQueryString())) {
                 // An exchange with an id Trino never mints has no owner, so it must not reach an arbitrary member
                 throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));
             }
@@ -306,13 +306,13 @@ public class RoutingTargetHandler
     /// initiate, and the browser callback (keyed by the `authIdHash` inside its `state`).
     /// Returns:
     ///
-    /// - a present backend: route the request there (the pinned coordinator is active
-    /// and healthy);
+    /// - a present backend: route the request there (the pinned coordinator is active, whatever
+    /// its health status in this instance's view);
     /// - empty: not a pinnable token-exchange request, or no pin recorded yet on this gateway
     /// (fall through to normal routing; the 401 challenge handler records the pin).
     ///
-    /// If the pinned coordinator is deactivated, unhealthy or removed from the fleet (see
-    /// [RoutingManager#isBackendActiveAndHealthy(String)]), the pin is dropped and the client is forced to
+    /// If the pinned coordinator is deactivated or removed from the fleet (see
+    /// [RoutingManager#isBackendActive(String)]), the pin is dropped and the client is forced to
     /// re-authenticate, since only the minting coordinator holds the exchange state.
     private Optional<String> getOAuth2StickyBackend(HttpServletRequest request)
     {
@@ -324,11 +324,13 @@ public class RoutingTargetHandler
         if (pinnedBackend == null) {
             return Optional.empty();
         }
-        if (routingManager.isBackendActiveAndHealthy(pinnedBackend)) {
+        if (routingManager.isBackendActive(pinnedBackend)) {
+            // Only the minting coordinator can finish the handshake, so route there whatever this
+            // instance's health view says
             return Optional.of(pinnedBackend);
         }
         oauth2RoutingStore.removeBackend(pinKey);
-        log.warn("OAuth2 pinned backend [%s] is unavailable for [%s]; forcing re-auth",
+        log.warn("OAuth2 pinned backend [%s] is no longer active for [%s]; forcing re-auth",
                 pinnedBackend,
                 OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString()));
         throw new WebApplicationException(OAuth2RoutingUtils.forceReAuthResponse(request.getRequestURI()));

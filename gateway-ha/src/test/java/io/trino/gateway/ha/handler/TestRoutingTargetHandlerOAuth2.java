@@ -86,8 +86,7 @@ final class TestRoutingTargetHandlerOAuth2
         RoutingManager routingManager = mock(RoutingManager.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
         when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.of("http://dead:8080"));
-        // No longer active and healthy (deactivated, unhealthy, or removed from the fleet).
-        when(routingManager.isBackendActiveAndHealthy("http://dead:8080")).thenReturn(false);
+        when(routingManager.isBackendActive("http://dead:8080")).thenReturn(false);
 
         HttpServletRequest request = oauthRequest("/oauth2/token/" + POLL_AUTH_ID);
 
@@ -108,8 +107,7 @@ final class TestRoutingTargetHandlerOAuth2
         RoutingManager routingManager = mock(RoutingManager.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
         when(store.findBackend(INITIATE_PIN_KEY)).thenReturn(Optional.of("http://dead:8080"));
-        // No longer active and healthy (deactivated, unhealthy, or removed from the fleet).
-        when(routingManager.isBackendActiveAndHealthy("http://dead:8080")).thenReturn(false);
+        when(routingManager.isBackendActive("http://dead:8080")).thenReturn(false);
 
         HttpServletRequest request = oauthRequest("/oauth2/token/initiate/" + INITIATE_AUTH_ID_HASH);
 
@@ -124,34 +122,13 @@ final class TestRoutingTargetHandlerOAuth2
     }
 
     @Test
-    void testForcesReAuthWhenPinnedBackendActiveButUnhealthy()
-    {
-        RoutingManager routingManager = mock(RoutingManager.class);
-        OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
-        when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.of("http://unhealthy:8080"));
-        // Active is not enough for non-pooled sticky routing: the pinned backend must also be healthy.
-        when(routingManager.isBackendActive("http://unhealthy:8080")).thenReturn(true);
-        when(routingManager.isBackendActiveAndHealthy("http://unhealthy:8080")).thenReturn(false);
-
-        HttpServletRequest request = oauthRequest("/oauth2/token/" + POLL_AUTH_ID);
-
-        assertThatThrownBy(() -> handler(routingManager, store).resolveRouting(request))
-                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
-                    assertThat(e.getResponse().getStatus()).isEqualTo(200);
-                    assertThat((String) e.getResponse().getEntity()).contains("\"error\"");
-                });
-
-        verify(store).removeBackend(POLL_PIN_KEY);
-    }
-
-    @Test
-    void testRoutesToPinnedBackendWhenActiveAndHealthy()
+    void testRoutesToPinnedBackendWhenActive()
     {
         RoutingManager routingManager = mock(RoutingManager.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
         when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.of("http://live:8080"));
-        // Active and healthy -> route the in-flight handshake there.
-        when(routingManager.isBackendActiveAndHealthy("http://live:8080")).thenReturn(true);
+        // Active, whatever its health -> route the in-flight handshake there.
+        when(routingManager.isBackendActive("http://live:8080")).thenReturn(true);
 
         HttpServletRequest request = oauthRequest("/oauth2/token/" + POLL_AUTH_ID);
 
@@ -171,7 +148,7 @@ final class TestRoutingTargetHandlerOAuth2
         // The callback carries no id in its path; it is pinned by the authIdHash inside the state JWT,
         // reusing the pin recorded for the initiate leg.
         when(store.findBackend(CALLBACK_PIN_KEY)).thenReturn(Optional.of("http://minting:8080"));
-        when(routingManager.isBackendActiveAndHealthy("http://minting:8080")).thenReturn(true);
+        when(routingManager.isBackendActive("http://minting:8080")).thenReturn(true);
 
         HttpServletRequest request = oauthRequest("/oauth2/callback");
         when(request.getQueryString()).thenReturn("code=abc&state=" + stateJwt(CALLBACK_AUTH_ID_HASH));

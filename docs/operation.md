@@ -419,13 +419,13 @@ first if you keep that history for audit. A CLOSED
 transaction binding is considered only when a batch deletes the last query or
 rejection that references it.
 
-Upgrading builds four indexes concurrently (migration V16). The migration connection
+Upgrading builds four indexes concurrently (migration V18). The migration connection
 has no statement timeout; on a large ledger the build takes a while and waits for
 older open transactions, but does not block writes. If a build is interrupted, the
 next startup repairs the failed migration record and the script rebuilds all four
 indexes, replacing an invalid one. The indexes add a small write cost to queries and transaction statements.
 
-Migration V19 builds the partial index for open transaction bindings concurrently.
+Migration V21 builds the partial index for open transaction bindings concurrently.
 It can wait for open transactions without blocking ledger writes. Apply it ahead
 of the new Gateway binary using the release artifact's `MigrateFromEnvironment`
 entry point, which runs and records pending Flyway migrations in order.

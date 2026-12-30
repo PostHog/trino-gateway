@@ -60,6 +60,9 @@ routing service is trusted like an operator of Trino Gateway itself:
 - Trino Gateway sends all request headers to the external routing service,
   except the headers listed in `excludeHeaders`. This includes credentials such
   as the `Authorization` header.
+- With `analyzeRequest` enabled, Trino Gateway also sends the full query text.
+  This includes any credentials in the query, such as the catalog properties of
+  a `CREATE CATALOG` statement.
 - The external routing service can override any header that Trino Gateway
   sends to the Trino clusters, including credentials such as the
   `Authorization` header and the user in the `X-Trino-User` header, unless the
@@ -418,7 +421,8 @@ authentication:
 A login session expires `sessionTimeout` after login, regardless of activity.
 It defaults to `30m`, must be at least `1m`, and the user has to log in again.
 Logging out removes the session token from the browser, but does not revoke it.
-A copy of the token stays valid until the session expires.
+A copy of the token stays valid until the session expires. The older
+`tokenExpiration` key is deprecated, but still sets the same duration.
 
 ```yaml
 authentication:

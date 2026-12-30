@@ -186,7 +186,11 @@ public class TransactionAwarenessService
     }
 
     @Override
-    public void observe(List<ClusterStats> stats)
+    public void observe(List<ClusterStats> stats) {}
+
+    /// Affinity replaces its whole memory snapshot, so it needs every backend at once.
+    @Override
+    public void observeCycle(List<ClusterStats> stats)
     {
         if (affinity != null) {
             lifecycleStats.affinityObservation(affinity.observe(stats, nanoTime.getAsLong()));
@@ -1145,7 +1149,7 @@ public class TransactionAwarenessService
                 if (responseHeader(response, "X-Trino-Started-Transaction-Id").isPresent() || responseHeader(response, "X-Trino-Clear-Transaction-Id").isPresent()) {
                     throw error(502, "Backend returned transaction lifecycle headers on query metadata");
                 }
-                if (body == null || !body.isObject() || !body.path("queryId").asText().equals(admission.queryId())) {
+                if (body == null || !body.isObject() || !body.path("queryId").asString("").equals(admission.queryId())) {
                     throw error(502, "Backend returned invalid query metadata");
                 }
                 store.recordResponse(admission.id(), new ResponseObservation(admission.queryId(), null, false, false, config.getTerminalRetentionSeconds()));

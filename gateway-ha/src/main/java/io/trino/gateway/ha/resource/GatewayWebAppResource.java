@@ -256,6 +256,9 @@ public class GatewayWebAppResource
     @Path("/getRoutingRulesLoadError")
     public Response getRoutingRulesLoadError()
     {
+        if (hostnameRoutingEnabled) {
+            return Response.status(Response.Status.NO_CONTENT).build();
+        }
         if (!isRulesEngineEnabled || isExternalRouting()) {
             return Response.ok(Result.ok()).build();
         }

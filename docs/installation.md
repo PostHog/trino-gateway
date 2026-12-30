@@ -355,6 +355,20 @@ created bigint
 CREATE INDEX oauth2_routing_created_idx ON oauth2_routing(created);
 ```
 
+Earlier builds of this fork named the key column `oauth_id`. The migrations run
+on startup convert that table. With `runMigrationsEnabled` set to `false`,
+convert it before upgrading. This ends the logins that are in progress:
+
+```sql
+DELETE FROM oauth2_routing;
+-- On MySQL before 8.0: CHANGE COLUMN oauth_id pin_key VARCHAR(256) NOT NULL
+ALTER TABLE oauth2_routing RENAME COLUMN oauth_id TO pin_key;
+```
+
+On PostgreSQL, earlier builds also numbered this fork's migrations differently.
+Run the `MigrateFromEnvironment` entry point of the release artifact instead of
+plain Flyway, because it also renumbers the recorded migrations.
+
 A pin is dropped, and the client is forced to re-authenticate, only when its
 coordinator is deactivated or removed. In pooled mode, a pin is also dropped
 when the pinned member becomes unavailable. Otherwise the request goes to the
@@ -765,7 +779,9 @@ By default, health checks are only performed on backends that are marked as
 active, and inactive backends report an `UNKNOWN` TrinoStatus. Set
 `checkInactiveBackends` to `true` to also check inactive backends, so that
 their TrinoStatus is up to date in the UI before they are activated. Inactive
-backends never receive traffic, regardless of their TrinoStatus.
+backends never receive traffic, regardless of their TrinoStatus. With the pooled
+lifecycle enabled, inactive backends are always checked, because pool members do
+not use the active state.
 
 ```yaml
 monitor:

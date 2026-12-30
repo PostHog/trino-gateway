@@ -16,7 +16,6 @@ package io.trino.gateway.ha.router;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.domain.RoutingRule;
-import io.trino.gateway.ha.persistence.JdbcConnectionManager;
 import io.trino.gateway.ha.persistence.dao.RoutingRuleRecord;
 import io.trino.gateway.ha.persistence.dao.RoutingRulesDao;
 import org.jdbi.v3.core.Jdbi;
@@ -46,11 +45,6 @@ public class DatabaseRoutingRulesStore
     // Sorted in Java because ORDER BY name depends on each database's collation
     private static final Comparator<RoutingRule> EVALUATION_ORDER = Comparator.comparing(RoutingRule::priority).thenComparing(RoutingRule::name);
     private final RoutingRulesDao dao;
-
-    public DatabaseRoutingRulesStore(JdbcConnectionManager connectionManager)
-    {
-        this(requireNonNull(connectionManager, "connectionManager is null").getJdbi());
-    }
 
     public DatabaseRoutingRulesStore(Jdbi jdbi)
     {

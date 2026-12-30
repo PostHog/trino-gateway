@@ -361,6 +361,14 @@ class TestPoolLifecycleService
     }
 
     @Test
+    void theCanonicalPayloadHashMatchesOlderBuildsForSupplementaryCharacters()
+    {
+        // SHA-256 of {"reason":"(backslash)uD83D(backslash)uDE00","stepId":"suspect"}, as recorded by builds that used Jackson 2
+        assertThat(PoolLifecycleService.canonicalHash(body("{\"stepId\":\"suspect\",\"reason\":\"" + Character.toString(0x1F600) + "\"}")))
+                .isEqualTo("91885625411f17d64b6541779c814c0c81ef2a7deab150baf181dc645a92ed73");
+    }
+
+    @Test
     void amissingOrMalformedBodyIsRejectedBeforeAnyDatabaseWork()
     {
         PoolLifecycleService service = service(true);

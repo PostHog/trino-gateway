@@ -88,6 +88,20 @@ final class TestPooledRoutingTargetHandlerOAuth2
     }
 
     @Test
+    void testMalformedBrowserLegNeverSelectsAnotherMember()
+    {
+        HttpServletRequest callback = oauthRequest("/oauth2/callback");
+        when(callback.getQueryString()).thenReturn("code=abc&state=" + stateJwt("short"));
+        for (HttpServletRequest request : List.of(callback, oauthRequest("/oauth2/token/initiate/short"))) {
+            TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
+            assertThatThrownBy(() -> handler(transactions, mock(OAuth2RoutingStore.class)).resolveRouting(request))
+                    .isInstanceOfSatisfying(WebApplicationException.class,
+                            failure -> assertThat(failure.getResponse().getStatus()).isEqualTo(401));
+            verify(transactions, never()).resolve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        }
+    }
+
+    @Test
     void testForcesReAuthAndDropsPinWhenPinnedBackendUnavailable()
     {
         TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);

@@ -145,15 +145,16 @@ public class ActiveClusterMonitor
     /// monitor `taskDelay`, so that a slow backend cannot delay the next cycle:
     ///
     /// - The stats of each backend are published as soon as its check completes, so a slow backend
-    ///   does not delay the status updates of the others.
+    ///   does not delay the status updates of the others. With a load source, all stats are published
+    ///   together at the end of the cycle instead, so that load is never missing in between.
     /// - A check that throws an exception reports the backend as unhealthy.
     /// - A check that started before the deadline, but did not complete, is cancelled, and the
     ///   backend is reported as unhealthy.
     /// - A check that did not start before the deadline, because all monitor threads were busy, is
     ///   cancelled, and the status of the backend is left unchanged, since the backend was not checked.
     /// - A check that completes after the deadline, before it is cancelled, is still published.
-    /// - Unless `checkInactiveBackends` is set, inactive backends are not checked, and are reported
-    ///   with an `UNKNOWN` status.
+    /// - Unless `checkInactiveBackends` is set or the pooled lifecycle is enabled, inactive backends
+    ///   are not checked, and are reported with an `UNKNOWN` status.
     ///
     /// Cancelling a check frees its monitor thread, which then starts one of the waiting checks.
     /// A real check takes longer than the cleanup, so it is cancelled again before it completes.
@@ -169,17 +170,17 @@ public class ActiveClusterMonitor
         if (poolMonitoringScope != null) {
             backends = poolMonitoringScope.monitored(backends);
         }
-        boolean enrichLoad = loadSource != null && loadSource.isEnabled();
-        List<ClusterStats> collected = enrichLoad ? new ArrayList<>() : null;
+        boolean checkInactive = checkInactiveBackends || (poolMonitoringScope != null && poolMonitoringScope.checksInactiveBackends());
+        List<ClusterStats> collected = new ArrayList<>();
         List<ProxyBackendConfiguration> allClusters = new ArrayList<>();
         for (ProxyBackendConfiguration backend : backends) {
-            if (checkInactiveBackends || backend.isActive()) {
+            if (checkInactive || backend.isActive()) {
                 allClusters.add(backend);
             }
             else {
                 // The status is held in memory by each Trino Gateway server, so a cluster deactivated
                 // through another server, or directly in the database, would otherwise keep its last status
-                collectOrPublish(collected, unknownClusterStats(backend));
+                report(collected, unknownClusterStats(backend));
             }
         }
         checkOrder.accept(allClusters);
@@ -205,7 +206,7 @@ public class ActiveClusterMonitor
             }
             ClusterStats stats = future.resultNow();
             completedChecks.add(stats.clusterId());
-            collectOrPublish(collected, stats);
+            report(collected, stats);
         }
         // Do not let checks that take longer than the monitor interval delay the next cycle
         for (ProxyBackendConfiguration backend : allClusters) {
@@ -217,7 +218,7 @@ public class ActiveClusterMonitor
             if (!future.cancel(true)) {
                 // The check completed after the deadline, but before it could be cancelled
                 if (future.state() == Future.State.SUCCESS) {
-                    collectOrPublish(collected, future.resultNow());
+                    report(collected, future.resultNow());
                 }
                 continue;
             }
@@ -226,30 +227,35 @@ public class ActiveClusterMonitor
             Long startTime = checkStartTimes.get(name);
             if (startTime != null && startTime - deadline < 0) {
                 log.warn("Health check of backend %s did not complete within %s", name, taskDelay);
-                collectOrPublish(collected, unhealthyClusterStats(backend));
+                report(collected, unhealthyClusterStats(backend));
             }
             else {
                 // All monitor threads were busy until the deadline, so the backend was not checked
                 log.warn("Health check of backend %s did not start within %s", name, taskDelay);
             }
         }
-        if (collected != null) {
-            List<ClusterStats> stats = loadSource.enrich(collected);
-            for (ClusterStats clusterStats : stats) {
-                publish(clusterStats);
-            }
+        if (enrichesLoad()) {
+            collected = loadSource.enrich(collected);
+            collected.forEach(this::publish);
+        }
+        List<ClusterStats> cycle = ImmutableList.copyOf(collected);
+        for (TrinoClusterStatsObserver observer : clusterStatsObservers) {
+            observer.observeCycle(cycle);
         }
         isInitialized = true;
     }
 
-    private void collectOrPublish(@Nullable List<ClusterStats> collected, ClusterStats stats)
+    private void report(List<ClusterStats> collected, ClusterStats stats)
     {
-        if (collected != null) {
-            collected.add(stats);
-        }
-        else {
+        collected.add(stats);
+        if (!enrichesLoad()) {
             publish(stats);
         }
+    }
+
+    private boolean enrichesLoad()
+    {
+        return loadSource != null && loadSource.isEnabled();
     }
 
     private ClusterStats monitorCluster(ProxyBackendConfiguration backend)

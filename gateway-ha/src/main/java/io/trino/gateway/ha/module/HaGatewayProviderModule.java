@@ -171,11 +171,11 @@ public class HaGatewayProviderModule
 
     @Provides
     @Singleton
-    public RoutingRulesStore getRoutingRulesStore(JdbcConnectionManager connectionManager)
+    public RoutingRulesStore getRoutingRulesStore(Jdbi jdbi)
     {
         RoutingRulesConfiguration routingRulesConfig = configuration.getRoutingRules();
         if (routingRulesConfig.getRulesType() == RulesType.DATABASE) {
-            return new DatabaseRoutingRulesStore(connectionManager);
+            return new DatabaseRoutingRulesStore(jdbi);
         }
         // Default to file-based storage (includes FILE and EXTERNAL types)
         return new FileRoutingRulesStore(routingRulesConfig.getRulesConfigPath());
@@ -286,33 +286,6 @@ public class HaGatewayProviderModule
             throw new IllegalArgumentException("The upstream selector requires a router HTTP client");
         }
         return getRoutingGroupSelector(null, configuration, Optional.empty());
-    }
-
-    public static RoutingGroupSelector getRoutingGroupSelector(HttpClient httpClient, HaGatewayConfiguration configuration)
-    {
-        if (configuration.getTransactionAwareness().isEnabled()) {
-            return new HostnameRoutingGroupSelector(configuration.getRouting());
-        }
-        RoutingRulesConfiguration routingRulesConfig = configuration.getRoutingRules();
-        if (routingRulesConfig.isRulesEngineEnabled()) {
-            try {
-                return switch (routingRulesConfig.getRulesType()) {
-                    case FILE -> RoutingGroupSelector.byRoutingRulesEngine(
-                            routingRulesConfig.getRulesConfigPath(),
-                            routingRulesConfig.getRulesRefreshPeriod(),
-                            configuration.getRequestAnalyzerConfig());
-                    case EXTERNAL -> {
-                        RulesExternalConfiguration rulesExternalConfiguration = routingRulesConfig.getRulesExternalConfiguration();
-                        yield RoutingGroupSelector.byRoutingExternal(httpClient, rulesExternalConfiguration, configuration.getRequestAnalyzerConfig());
-                    }
-                    case DATABASE -> RoutingGroupSelector.byRoutingGroupHeader();
-                };
-            }
-            catch (Exception e) {
-                log.error(e, "Failed to initialize %s routing rules, falling back to the %s header", routingRulesConfig.getRulesType(), RoutingGroupSelector.ROUTING_GROUP_HEADER);
-            }
-        }
-        return RoutingGroupSelector.byRoutingGroupHeader();
     }
 
     @Provides
