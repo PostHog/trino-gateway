@@ -29,11 +29,9 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-/**
- * Test-only compatibility vocabulary for core ledger tests. Every fixture backend is a certified
- * pooled member; admissions and lifecycle transitions use the production pooled protocol rather
- * than resurrecting the removed non-pooled administration paths.
- */
+/// Test-only compatibility vocabulary for core ledger tests. Every fixture backend is a certified
+/// pooled member; admissions and lifecycle transitions use the production pooled protocol rather
+/// than resurrecting the removed non-pooled administration paths.
 public final class PooledTransactionStoreFixture
 {
     private final TransactionStore transactions;

@@ -16,18 +16,19 @@ package io.trino.gateway.ha.router;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.SerializerProvider;
-import com.fasterxml.jackson.databind.annotation.JsonSerialize;
-import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
+import com.google.common.collect.Maps;
 import io.airlift.compress.v3.MalformedInputException;
 import io.airlift.compress.v3.zstd.ZstdDecompressor;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
+import io.trino.grammar.sql.SqlBaseLexer;
+import io.trino.sql.ExpressionFormatter;
+import io.trino.sql.SqlFormatter;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.AddColumn;
@@ -41,6 +42,7 @@ import io.trino.sql.tree.CreateSchema;
 import io.trino.sql.tree.CreateTable;
 import io.trino.sql.tree.CreateTableAsSelect;
 import io.trino.sql.tree.CreateView;
+import io.trino.sql.tree.DefaultTraversalVisitor;
 import io.trino.sql.tree.DropBranch;
 import io.trino.sql.tree.DropCatalog;
 import io.trino.sql.tree.DropColumn;
@@ -56,10 +58,15 @@ import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.FastForwardBranch;
 import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.Insert;
+import io.trino.sql.tree.LongLiteral;
+import io.trino.sql.tree.MaterializedViewExecute;
 import io.trino.sql.tree.Node;
 import io.trino.sql.tree.NodeLocation;
+import io.trino.sql.tree.OrderBy;
+import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.QuerySpecification;
 import io.trino.sql.tree.RefreshMaterializedView;
 import io.trino.sql.tree.RefreshView;
 import io.trino.sql.tree.RenameColumn;
@@ -76,6 +83,8 @@ import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
 import io.trino.sql.tree.ShowSchemas;
 import io.trino.sql.tree.ShowTables;
+import io.trino.sql.tree.SimpleGroupBy;
+import io.trino.sql.tree.SortItem;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.StringLiteral;
 import io.trino.sql.tree.Table;
@@ -85,15 +94,27 @@ import io.trino.sql.tree.WithQuery;
 import jakarta.ws.rs.HttpMethod;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MediaType;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.annotation.JsonSerialize;
+import tools.jackson.databind.ser.std.StdSerializer;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URLDecoder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -117,11 +138,22 @@ public class TrinoQueryProperties
     public static final String TRINO_CATALOG_HEADER_NAME = "X-Trino-Catalog";
     public static final String TRINO_SCHEMA_HEADER_NAME = "X-Trino-Schema";
     public static final String TRINO_PREPARED_STATEMENT_HEADER_NAME = "X-Trino-Prepared-Statement";
+    public static final String UNQUALIFIED_CATALOG = "catalog";
+    public static final String UNQUALIFIED_SCHEMA = "schema";
+    public static final String UNQUALIFIED_TABLE = "table";
+    public static final String UNQUALIFIED_FUNCTION = "function";
+    public static final String UNQUALIFIED_PROCEDURE = "procedure";
 
     // Same splitting as io.trino.server.HttpRequestSessionContextFactory: proxies that merge repeated headers
     // join them with ", ", so entries and the name=value halves are trimmed and empty entries dropped.
     private static final Splitter HEADER_ENTRY_SPLITTER = Splitter.on(',').trimResults().omitEmptyStrings();
     private static final Splitter HEADER_NAME_VALUE_SPLITTER = Splitter.on('=').trimResults();
+
+    // Deeply nested statements make the SQL parser retain large amounts of memory,
+    // far below the limit at which it fails with a stack overflow
+    static final int MAX_NESTING_DEPTH = 1000;
+    // The tokens before FUNCTION that start a SQL routine, rather than a column named function
+    private static final Set<Integer> ROUTINE_PREFIXES = ImmutableSet.of(SqlBaseLexer.CREATE, SqlBaseLexer.REPLACE, SqlBaseLexer.WITH);
 
     private final Logger log = Logger.get(TrinoQueryProperties.class);
     private final boolean isClientsUseV2Format;
@@ -140,6 +172,8 @@ public class TrinoQueryProperties
     private boolean isNewQuerySubmission;
     private Optional<String> errorMessage = Optional.empty();
     private Optional<String> queryId = Optional.empty();
+    private Map<String, Set<String>> unqualifiedNames = ImmutableMap.of();
+    private Optional<String> boundBody = Optional.empty();
 
     @JsonCreator
     public TrinoQueryProperties(
@@ -153,7 +187,9 @@ public class TrinoQueryProperties
             @JsonProperty("schemas") Set<String> schemas,
             @JsonProperty("catalogSchemas") Set<String> catalogSchemas,
             @JsonProperty("isNewQuerySubmission") boolean isNewQuerySubmission,
-            @JsonProperty("errorMessage") Optional<String> errorMessage)
+            @JsonProperty("errorMessage") Optional<String> errorMessage,
+            @JsonProperty("unqualifiedNames") Map<String, Set<String>> unqualifiedNames,
+            @JsonProperty("boundBody") Optional<String> boundBody)
     {
         this.body = requireNonNullElse(body, "");
         this.queryType = requireNonNullElse(queryType, "");
@@ -167,6 +203,10 @@ public class TrinoQueryProperties
         this.catalogSchemas = requireNonNullElse(catalogSchemas, ImmutableSet.of());
         this.isNewQuerySubmission = isNewQuerySubmission;
         this.errorMessage = requireNonNullElse(errorMessage, Optional.empty());
+        this.unqualifiedNames = ImmutableMap.copyOf(Maps.transformValues(
+                requireNonNullElse(unqualifiedNames, ImmutableMap.<String, Set<String>>of()),
+                names -> ImmutableSet.copyOf(requireNonNullElse(names, ImmutableSet.of()))));
+        this.boundBody = requireNonNullElse(boundBody, Optional.empty());
         isClientsUseV2Format = false;
         maxBodySize = -1;
     }
@@ -183,6 +223,8 @@ public class TrinoQueryProperties
                 ImmutableSet.of(),
                 ImmutableSet.of(),
                 false,
+                Optional.empty(),
+                ImmutableMap.of(),
                 Optional.empty());
     }
 
@@ -198,6 +240,181 @@ public class TrinoQueryProperties
             isNewQuerySubmission = true;
             processRequestBody(requestContext);
         }
+    }
+
+    private boolean exceedsMaxNestingDepth(String sql)
+    {
+        if (nestingDepthExceeds(sql, MAX_NESTING_DEPTH)) {
+            log.warn("Query nesting depth greater than %s detected, skipping query analysis", MAX_NESTING_DEPTH);
+            errorMessage = Optional.of("Query nesting depth is greater than " + MAX_NESTING_DEPTH);
+            return true;
+        }
+        return false;
+    }
+
+    /// Counts the nesting of parentheses, brackets, `CASE`, and the blocks of SQL routines with the
+    /// lexer of the SQL parser, which works in linear time and constant memory. A closing token only
+    /// closes the nearest open block of its own kind, so a closing token without a match never lowers
+    /// the depth: `END` closes `CASE` and `BEGIN`, and `END CASE`, `END IF`, `END WHILE`, `END LOOP`,
+    /// and `END REPEAT` close their own kind. The blocks of SQL routines are only counted after
+    /// `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION`, or `WITH FUNCTION`, because `BEGIN`, `IF`,
+    /// `WHILE`, `LOOP`, `REPEAT`, and `FUNCTION` are also valid column names. The `if` and `repeat`
+    /// functions are told apart from the blocks by the parenthesis that follows them, and `IF (...)`
+    /// is a block when `THEN` follows.
+    ///
+    /// Known limitations, which do not matter for realistic statements:
+    /// - After `WITH FUNCTION`, the keywords of routine blocks are counted for the rest of the
+    ///   statement, including the query that follows the routines, which can only overcount.
+    /// - An `IF` block whose condition starts with a parenthesis that does not enclose the whole
+    ///   condition, such as `IF (x) > 0 THEN`, is not counted, which can only undercount.
+    static boolean nestingDepthExceeds(String sql, int maxDepth)
+    {
+        SqlBaseLexer lexer = new SqlBaseLexer(CharStreams.fromString(sql));
+        lexer.removeErrorListeners();
+        NestingBlocks blocks = new NestingBlocks();
+        boolean routine = false;
+        int previousType = Token.INVALID_TYPE;
+        Token token = nextToken(lexer);
+        while (token.getType() != Token.EOF) {
+            Token next = nextToken(lexer);
+            if (token.getType() == SqlBaseLexer.FUNCTION && ROUTINE_PREFIXES.contains(previousType)) {
+                routine = true;
+            }
+            boolean parenthesisFollows = next.getText().equals("(");
+            Optional<NestingBlock> opened = switch (token.getType()) {
+                case SqlBaseLexer.CASE -> Optional.of(NestingBlock.CASE);
+                case SqlBaseLexer.BEGIN -> routineBlock(routine, NestingBlock.BEGIN);
+                case SqlBaseLexer.IF -> routineBlock(routine, parenthesisFollows ? NestingBlock.IF_OR_FUNCTION : NestingBlock.IF);
+                case SqlBaseLexer.WHILE -> routineBlock(routine, NestingBlock.WHILE);
+                case SqlBaseLexer.LOOP -> routineBlock(routine, NestingBlock.LOOP);
+                case SqlBaseLexer.REPEAT -> parenthesisFollows ? Optional.empty() : routineBlock(routine, NestingBlock.REPEAT);
+                default -> switch (token.getText()) {
+                    case "(" -> Optional.of(NestingBlock.PARENTHESIS);
+                    case "[" -> Optional.of(NestingBlock.BRACKET);
+                    default -> Optional.empty();
+                };
+            };
+            if (opened.isPresent()) {
+                blocks.push(opened.get());
+                if (blocks.depth() > maxDepth) {
+                    return true;
+                }
+            }
+            else if (token.getType() == SqlBaseLexer.END) {
+                Optional<NestingBlock> closed = switch (next.getType()) {
+                    case SqlBaseLexer.CASE -> Optional.of(NestingBlock.CASE);
+                    case SqlBaseLexer.IF -> Optional.of(NestingBlock.IF);
+                    case SqlBaseLexer.WHILE -> Optional.of(NestingBlock.WHILE);
+                    case SqlBaseLexer.LOOP -> Optional.of(NestingBlock.LOOP);
+                    case SqlBaseLexer.REPEAT -> Optional.of(NestingBlock.REPEAT);
+                    default -> Optional.empty();
+                };
+                if (closed.isPresent()) {
+                    // The keyword after END names the block it closes, and opens nothing
+                    next = nextToken(lexer);
+                    blocks.close(EnumSet.of(closed.get()));
+                }
+                else {
+                    blocks.close(EnumSet.of(NestingBlock.CASE, NestingBlock.BEGIN));
+                }
+            }
+            else if (token.getText().equals(")")) {
+                blocks.close(EnumSet.of(NestingBlock.PARENTHESIS));
+                if (blocks.peek() == NestingBlock.IF_OR_FUNCTION) {
+                    blocks.pop();
+                    if (next.getType() == SqlBaseLexer.THEN) {
+                        blocks.push(NestingBlock.IF);
+                    }
+                }
+            }
+            else if (token.getText().equals("]")) {
+                blocks.close(EnumSet.of(NestingBlock.BRACKET));
+            }
+            previousType = token.getType();
+            token = next;
+        }
+        return false;
+    }
+
+    private static Optional<NestingBlock> routineBlock(boolean routine, NestingBlock block)
+    {
+        return routine ? Optional.of(block) : Optional.empty();
+    }
+
+    private static Token nextToken(SqlBaseLexer lexer)
+    {
+        Token token = lexer.nextToken();
+        while (token.getChannel() != Token.DEFAULT_CHANNEL) {
+            token = lexer.nextToken();
+        }
+        return token;
+    }
+
+    /// The open blocks, with a count for each kind, so that finding the nearest open block of a kind
+    /// takes constant time
+    private static final class NestingBlocks
+    {
+        private final Deque<NestingBlock> blocks = new ArrayDeque<>();
+        private final Map<NestingBlock, Integer> counts = new EnumMap<>(NestingBlock.class);
+        private int depth;
+
+        void push(NestingBlock block)
+        {
+            blocks.push(block);
+            counts.merge(block, 1, Integer::sum);
+            if (block != NestingBlock.IF_OR_FUNCTION) {
+                depth++;
+            }
+        }
+
+        NestingBlock pop()
+        {
+            NestingBlock block = blocks.pop();
+            counts.merge(block, -1, Integer::sum);
+            if (block != NestingBlock.IF_OR_FUNCTION) {
+                depth--;
+            }
+            return block;
+        }
+
+        NestingBlock peek()
+        {
+            return blocks.peek();
+        }
+
+        /// The depth without the IF_OR_FUNCTION blocks, which are always followed by a parenthesis
+        int depth()
+        {
+            return depth;
+        }
+
+        /// Closes the nearest open block of one of the kinds, together with any block opened inside
+        /// it that was not closed, which happens only for a statement that does not parse. Does
+        /// nothing if no block of these kinds is open.
+        void close(Set<NestingBlock> kinds)
+        {
+            if (kinds.stream().allMatch(kind -> counts.getOrDefault(kind, 0) == 0)) {
+                return;
+            }
+            while (!kinds.contains(pop())) {
+                // Discard the blocks opened inside the closed block
+            }
+        }
+    }
+
+    private enum NestingBlock
+    {
+        PARENTHESIS,
+        BRACKET,
+        CASE,
+        BEGIN,
+        IF,
+        // IF followed by a parenthesis, which is a block if THEN follows the closing parenthesis, and
+        // the if function otherwise
+        IF_OR_FUNCTION,
+        WHILE,
+        LOOP,
+        REPEAT,
     }
 
     private void processRequestBody(BufferedReader reader, Map<String, String> preparedStatements)
@@ -237,20 +454,32 @@ public class TrinoQueryProperties
                 }
             }
 
+            if (exceedsMaxNestingDepth(body)) {
+                return;
+            }
             Statement statement = parser.createStatement(body);
             if (statement.getClass() == Execute.class) {
-                String statementName = ((Execute) statement).getName().getValue();
+                Execute execute = (Execute) statement;
+                String statementName = execute.getName().getValue();
                 if (!preparedStatements.containsKey(statementName)) {
                     log.error("No prepared statement matching execute: %s", recordedText(body));
                     queryType = "Execute";
                     return;
                 }
                 body = preparedStatements.get(statementName);
+                if (exceedsMaxNestingDepth(body)) {
+                    return;
+                }
                 statement = parser.createStatement(body);
+                boundBody = bindParameters(parser, statement, execute.getParameters());
             }
             else if (statement instanceof ExecuteImmediate executeImmediate) {
                 body = executeImmediate.getStatement().getValue();
+                if (exceedsMaxNestingDepth(body)) {
+                    return;
+                }
                 statement = parser.createStatement(body);
+                boundBody = bindParameters(parser, statement, executeImmediate.getParameters());
             }
 
             queryType = statement.getClass().getSimpleName();
@@ -260,9 +489,11 @@ public class TrinoQueryProperties
             ImmutableSet.Builder<String> schemaBuilder = ImmutableSet.builder();
             ImmutableSet.Builder<String> catalogSchemaBuilder = ImmutableSet.builder();
             Set<QualifiedName> temporaryTables = new HashSet<>();
+            Names names = new Names(tableBuilder);
 
-            visitNode(statement, tableBuilder, catalogBuilder, schemaBuilder, catalogSchemaBuilder, temporaryTables);
+            visitNode(statement, names, catalogBuilder, schemaBuilder, catalogSchemaBuilder, temporaryTables);
             tables = tableBuilder.build();
+            unqualifiedNames = names.unqualifiedNames();
             catalogBuilder.addAll(tables.stream().map(q -> q.getParts().getFirst()).iterator());
             catalogs = catalogBuilder.build();
             schemaBuilder.addAll(tables.stream().map(q -> q.getParts().get(1)).iterator());
@@ -338,7 +569,7 @@ public class TrinoQueryProperties
             for (String preparedStatement : HEADER_ENTRY_SPLITTER.split(headers.nextElement())) {
                 List<String> nameValue = HEADER_NAME_VALUE_SPLITTER.splitToList(preparedStatement);
                 if (nameValue.size() != 2) {
-                    throw new RequestParsingException("preparedStatement must be formatted as name=value, but is %s".formatted(preparedStatement));
+                    throw new RequestParsingException("preparedStatement must be formatted as name=value");
                 }
                 // The header value is URL encoded, so "$zstd:" arrives as "%24zstd%3A". Decoding must happen
                 // in this order, matching io.trino.server.HttpRequestSessionContextFactory, or the prefix never matches.
@@ -418,7 +649,7 @@ public class TrinoQueryProperties
 
     private void visitNode(
             Node node,
-            ImmutableSet.Builder<QualifiedName> tableBuilder,
+            Names names,
             ImmutableSet.Builder<String> catalogBuilder,
             ImmutableSet.Builder<String> schemaBuilder,
             ImmutableSet.Builder<String> catalogSchemaBuilder,
@@ -426,107 +657,80 @@ public class TrinoQueryProperties
             throws RequestParsingException
     {
         switch (node) {
-            case AddColumn s -> tableBuilder.add(qualifyName(s.getName()));
-            case Analyze s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case Call call -> queryId = extractQueryIdFromCall(call);
+            case AddColumn s -> names.add(s.getName());
+            case Analyze s -> names.add(s.getTableName());
+            case Call call -> queryId = extractQueryIdFromCall(call, names);
             case CreateCatalog s -> catalogBuilder.add(s.getCatalogName().getValue());
-            case CreateMaterializedView s -> tableBuilder.add(qualifyName(s.getName()));
-            case CreateSchema s -> setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(s.getSchemaName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
-            case CreateTable s -> tableBuilder.add(qualifyName(s.getName()));
-            case CreateView s -> tableBuilder.add(qualifyName(s.getName()));
-            case CreateTableAsSelect s -> tableBuilder.add(qualifyName(s.getName()));
+            case CreateMaterializedView s -> names.add(s.getName());
+            case CreateSchema s -> setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(s.getSchemaName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+            case CreateTable s -> names.add(s.getName());
+            case CreateView s -> names.add(s.getName());
+            case CreateTableAsSelect s -> names.add(s.getName());
             case DropCatalog s -> catalogBuilder.add(s.getCatalogName().getValue());
-            case DropSchema s -> setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(s.getSchemaName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
-            case DropTable s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case Insert s -> tableBuilder.add(qualifyName(s.getTarget()));
+            case DropSchema s -> setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(s.getSchemaName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+            case DropTable s -> names.add(s.getTableName());
+            case Insert s -> names.add(s.getTarget());
             case Query q -> q.getWith().ifPresent(with -> temporaryTables.addAll(with.getQueries().stream().map(WithQuery::getName).map(Identifier::getValue).map(QualifiedName::of).toList()));
-            case RenameMaterializedView s -> {
-                tableBuilder.add(qualifyName(s.getSource()));
-                tableBuilder.add(qualifyName(s.getTarget()));
-            }
+            case RenameMaterializedView s -> names.addRenamed(s.getSource(), s.getTarget());
             case RenameSchema s -> {
-                setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(s.getSource()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
-                QualifiedName targetSchema;
-                if (s.getSource().getParts().size() == 1) {
-                    if (defaultCatalog.isPresent()) {
-                        targetSchema = QualifiedName.of(defaultCatalog.orElseThrow(), s.getTarget().getValue());
-                    }
-                    else {
-                        errorMessage = Optional.of("defaultCatalog is not present");
-                        return;
-                    }
+                setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(s.getSource()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+                // The target schema stays in the catalog of the source
+                Optional<String> targetCatalog = s.getSource().getParts().size() == 1 ? defaultCatalog : Optional.of(s.getSource().getParts().getFirst());
+                if (targetCatalog.isPresent()) {
+                    setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(QualifiedName.of(targetCatalog.get(), s.getTarget().getValue())), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
                 }
                 else {
-                    targetSchema = QualifiedName.of(s.getSource().getParts().getFirst(), s.getTarget().getValue());
-                }
-                setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(targetSchema), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
-            }
-            case RenameTable s -> {
-                QualifiedName qualifiedSource = qualifyName(s.getSource());
-                tableBuilder.add(qualifiedSource);
-                QualifiedName target = s.getTarget();
-                if (target.getParts().size() == 1) {
-                    tableBuilder.add(QualifiedName.of(qualifiedSource.getParts().getFirst(), qualifiedSource.getParts().get(1), target.getParts().getFirst()));
-                }
-                else {
-                    tableBuilder.add(QualifiedName.of(qualifiedSource.getParts().getFirst(), target.getParts().getFirst(), target.getParts().get(1)));
+                    names.addUnqualified(UNQUALIFIED_SCHEMA, QualifiedName.of(s.getTarget().getValue()));
                 }
             }
-            case RenameView s -> {
-                QualifiedName qualifiedSource = qualifyName(s.getSource());
-                tableBuilder.add(qualifiedSource);
-                QualifiedName target = s.getTarget();
-                if (target.getParts().size() == 1) {
-                    tableBuilder.add(QualifiedName.of(qualifiedSource.getParts().getFirst(), qualifiedSource.getParts().get(1), target.getParts().getFirst()));
-                }
-                else {
-                    tableBuilder.add(QualifiedName.of(qualifiedSource.getParts().getFirst(), target.getParts().getFirst(), target.getParts().get(1)));
-                }
-            }
-            case SetProperties s -> tableBuilder.add(qualifyName(s.getName()));
-            case ShowColumns s -> tableBuilder.add(qualifyName(s.getTable()));
+            case RenameTable s -> names.addRenamed(s.getSource(), s.getTarget());
+            case RenameView s -> names.addRenamed(s.getSource(), s.getTarget());
+            case SetProperties s -> names.add(s.getName());
+            case ShowColumns s -> names.add(s.getTable());
             case ShowCreate s -> {
                 if (s.getType() == ShowCreate.Type.SCHEMA) {
-                    setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(s.getName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+                    setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(s.getName()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
                 }
                 else {
-                    tableBuilder.add(qualifyName(s.getName()));
+                    names.add(s.getName());
                 }
             }
-            case ShowSchemas s -> catalogBuilder.add(s.getCatalog().map(Identifier::getValue).or(() -> defaultCatalog).orElseThrow(this::unsetDefaultExceptionSupplier));
-            case ShowTables s -> setCatalogAndSchemaNameFromSchemaQualifiedName(s.getSchema(), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+            case ShowSchemas s -> s.getCatalog().map(Identifier::getValue).or(() -> defaultCatalog)
+                    .ifPresentOrElse(catalogBuilder::add, () -> names.addUnqualified(UNQUALIFIED_CATALOG, ""));
+            case ShowTables s -> setCatalogAndSchemaNameFromSchemaQualifiedName(names, s.getSchema(), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
             case SetAuthorizationStatement setAuthorization -> {
                 if (setAuthorization.getOwnedEntityKind().equals("SCHEMA")) {
-                    setCatalogAndSchemaNameFromSchemaQualifiedName(Optional.of(setAuthorization.getSource()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
+                    setCatalogAndSchemaNameFromSchemaQualifiedName(names, Optional.of(setAuthorization.getSource()), catalogBuilder, schemaBuilder, catalogSchemaBuilder);
                 }
                 else {
-                    tableBuilder.add(qualifyName(setAuthorization.getSource()));
+                    names.add(setAuthorization.getSource());
                 }
             }
             case Table s -> {
                 // ignore temporary tables as they can have various table parts
                 if (!temporaryTables.contains(s.getName())) {
-                    tableBuilder.add(qualifyName(s.getName()));
+                    names.add(s.getName());
                 }
             }
-            case TableFunctionInvocation s -> tableBuilder.add(qualifyName(s.getName()));
-            case TruncateTable s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case DropView s -> tableBuilder.add(qualifyName(s.getName()));
-            case DropMaterializedView s -> tableBuilder.add(qualifyName(s.getName()));
-            case RefreshMaterializedView s -> tableBuilder.add(qualifyName(s.getName()));
-            case RefreshView s -> tableBuilder.add(qualifyName(s.getName()));
+            case TableFunctionInvocation s -> names.addTableFunction(s.getName());
+            case TruncateTable s -> names.add(s.getTableName());
+            case DropView s -> names.add(s.getName());
+            case DropMaterializedView s -> names.add(s.getName());
+            case MaterializedViewExecute s -> names.add(s.getName());
+            case RefreshMaterializedView s -> names.add(s.getName());
+            case RefreshView s -> names.add(s.getName());
             // ALTER TABLE ... column operations: the modified table is what routing cares about
-            case DropColumn s -> tableBuilder.add(qualifyName(s.getTable()));
-            case RenameColumn s -> tableBuilder.add(qualifyName(s.getTable()));
-            case SetColumnType s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case SetDefaultValue s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case DropDefaultValue s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case DropNotNullConstraint s -> tableBuilder.add(qualifyName(s.getTable()));
+            case DropColumn s -> names.add(s.getTable());
+            case RenameColumn s -> names.add(s.getTable());
+            case SetColumnType s -> names.add(s.getTableName());
+            case SetDefaultValue s -> names.add(s.getTableName());
+            case DropDefaultValue s -> names.add(s.getTableName());
+            case DropNotNullConstraint s -> names.add(s.getTable());
             // Branch DDL operates on a table
-            case CreateBranch s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case DropBranch s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case FastForwardBranch s -> tableBuilder.add(qualifyName(s.getTableName()));
-            case ShowBranches s -> tableBuilder.add(qualifyName(s.getTableName()));
+            case CreateBranch s -> names.add(s.getTableName());
+            case DropBranch s -> names.add(s.getTableName());
+            case FastForwardBranch s -> names.add(s.getTableName());
+            case ShowBranches s -> names.add(s.getTableName());
             case Comment s -> {
                 if (s.getType() == Comment.Type.COLUMN) {
                     // For a column comment the QualifiedName is the column path (...schema.table.column);
@@ -535,26 +739,30 @@ public class TrinoQueryProperties
                     // an empty QualifiedName, which would throw).
                     Optional<QualifiedName> tableName = s.getName().getPrefix();
                     if (tableName.isPresent()) {
-                        tableBuilder.add(qualifyName(tableName.get()));
+                        names.add(tableName.get());
                     }
                 }
                 else {
-                    tableBuilder.add(qualifyName(s.getName()));
+                    names.add(s.getName());
                 }
             }
             default -> {}
         }
 
         for (Node child : node.getChildren()) {
-            visitNode(child, tableBuilder, catalogBuilder, schemaBuilder, catalogSchemaBuilder, temporaryTables);
+            visitNode(child, names, catalogBuilder, schemaBuilder, catalogSchemaBuilder, temporaryTables);
         }
     }
 
-    private Optional<String> extractQueryIdFromCall(Call call)
+    private Optional<String> extractQueryIdFromCall(Call call, Names names)
             throws RequestParsingException
     {
-        QualifiedName callName = qualifyName(call.getName());
-        if (callName.equals(QualifiedName.of("system", "runtime", "kill_query"))) {
+        Optional<QualifiedName> callName = tryQualifyName(call.getName());
+        if (callName.isEmpty()) {
+            names.addUnqualified(UNQUALIFIED_PROCEDURE, call.getName());
+            return Optional.empty();
+        }
+        if (callName.get().equals(QualifiedName.of("system", "runtime", "kill_query"))) {
             Expression argument = call.getArguments().getFirst().getValue();
             checkArgument(argument instanceof StringLiteral, "Unable to route kill_query procedures where the first argument is not a String Literal");
             return Optional.of(((StringLiteral) argument).getValue());
@@ -563,26 +771,33 @@ public class TrinoQueryProperties
     }
 
     private void setCatalogAndSchemaNameFromSchemaQualifiedName(
+            Names names,
             Optional<QualifiedName> schemaOptional,
             ImmutableSet.Builder<String> catalogBuilder,
             ImmutableSet.Builder<String> schemaBuilder,
             ImmutableSet.Builder<String> catalogSchemaBuilder)
-            throws RequestParsingException
     {
         if (schemaOptional.isEmpty()) {
-            schemaBuilder.add(defaultSchema.orElseThrow(this::unsetDefaultExceptionSupplier));
-            catalogBuilder.add(defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier));
-            catalogSchemaBuilder.add("%s.%s".formatted(
-                    defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier),
-                    defaultSchema.orElseThrow(this::unsetDefaultExceptionSupplier)));
+            if (defaultCatalog.isEmpty() || defaultSchema.isEmpty()) {
+                // Nothing is written in the SQL, so the reference has an empty name
+                names.addUnqualified(UNQUALIFIED_SCHEMA, "");
+                return;
+            }
+            schemaBuilder.add(defaultSchema.get());
+            catalogBuilder.add(defaultCatalog.get());
+            catalogSchemaBuilder.add("%s.%s".formatted(defaultCatalog.get(), defaultSchema.get()));
         }
         else {
             QualifiedName schema = schemaOptional.orElseThrow();
             switch (schema.getParts().size()) {
                 case 1 -> {
+                    if (defaultCatalog.isEmpty()) {
+                        names.addUnqualified(UNQUALIFIED_SCHEMA, schema);
+                        return;
+                    }
                     schemaBuilder.add(schema.getParts().getFirst());
-                    catalogBuilder.add(defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier));
-                    catalogSchemaBuilder.add("%s.%s".formatted(defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier), schema.getParts().getFirst()));
+                    catalogBuilder.add(defaultCatalog.get());
+                    catalogSchemaBuilder.add("%s.%s".formatted(defaultCatalog.get(), schema.getParts().getFirst()));
                 }
                 case 2 -> {
                     schemaBuilder.add(schema.getParts().get(1));
@@ -594,21 +809,92 @@ public class TrinoQueryProperties
         }
     }
 
-    private RequestParsingException unsetDefaultExceptionSupplier()
-    {
-        return new RequestParsingException("Name not fully qualified");
-    }
-
-    private QualifiedName qualifyName(QualifiedName name)
+    /// Qualifies a table, table function, or procedure name with the default catalog and schema from the request
+    /// headers. Returns empty when a needed default is not set, because Trino can still resolve the name with its server
+    /// defaults, which Trino Gateway does not know.
+    private Optional<QualifiedName> tryQualifyName(QualifiedName name)
             throws RequestParsingException
     {
         List<String> nameParts = name.getParts();
         return switch (nameParts.size()) {
-            case 1 -> QualifiedName.of(defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier), defaultSchema.orElseThrow(this::unsetDefaultExceptionSupplier), nameParts.getFirst());
-            case 2 -> QualifiedName.of(defaultCatalog.orElseThrow(this::unsetDefaultExceptionSupplier), nameParts.getFirst(), nameParts.get(1));
-            case 3 -> QualifiedName.of(nameParts.getFirst(), nameParts.get(1), nameParts.get(2));
+            case 1 -> defaultCatalog.flatMap(catalog -> defaultSchema.map(schema -> QualifiedName.of(catalog, schema, nameParts.getFirst())));
+            case 2 -> defaultCatalog.map(catalog -> QualifiedName.of(catalog, nameParts.getFirst(), nameParts.get(1)));
+            case 3 -> Optional.of(QualifiedName.of(nameParts.getFirst(), nameParts.get(1), nameParts.get(2)));
             default -> throw new RequestParsingException("Unexpected qualified name: " + name.getParts());
         };
+    }
+
+    /// Collects table names, and keeps apart the names that cannot be qualified from the request defaults.
+    private class Names
+    {
+        private final ImmutableSet.Builder<QualifiedName> tableBuilder;
+        private final ImmutableSetMultimap.Builder<String, String> unqualifiedNameBuilder = ImmutableSetMultimap.builder();
+
+        private Names(ImmutableSet.Builder<QualifiedName> tableBuilder)
+        {
+            this.tableBuilder = tableBuilder;
+        }
+
+        private void add(QualifiedName name)
+                throws RequestParsingException
+        {
+            tryQualifyName(name).ifPresentOrElse(tableBuilder::add, () -> addUnqualified(UNQUALIFIED_TABLE, name));
+        }
+
+        /// Trino resolves a single-part table function name through the SQL path rather than the session catalog and
+        /// schema, and Trino Gateway does not read the path, so only names with a schema part are recorded.
+        private void addTableFunction(QualifiedName name)
+                throws RequestParsingException
+        {
+            if (name.getParts().size() > 1) {
+                tryQualifyName(name).ifPresentOrElse(tableBuilder::add, () -> addUnqualified(UNQUALIFIED_FUNCTION, name));
+            }
+        }
+
+        /// Adds the source and the target of a table, view or materialized view rename. Like Trino's
+        /// `MetadataUtil.createTargetQualifiedObjectName`, the target takes the parts it does not have from the
+        /// source, not from the session defaults.
+        private void addRenamed(QualifiedName source, QualifiedName target)
+                throws RequestParsingException
+        {
+            List<String> targetParts = target.getParts();
+            if (targetParts.size() > 3) {
+                throw new RequestParsingException("Unexpected qualified name: " + targetParts);
+            }
+            Optional<QualifiedName> qualifiedSource = tryQualifyName(source);
+            if (qualifiedSource.isEmpty()) {
+                addUnqualified(UNQUALIFIED_TABLE, source);
+                if (targetParts.size() == 3) {
+                    add(target);
+                }
+                else {
+                    addUnqualified(UNQUALIFIED_TABLE, target);
+                }
+                return;
+            }
+            tableBuilder.add(qualifiedSource.get());
+            List<String> sourceParts = qualifiedSource.get().getParts();
+            tableBuilder.add(switch (targetParts.size()) {
+                case 1 -> QualifiedName.of(sourceParts.getFirst(), sourceParts.get(1), targetParts.getFirst());
+                case 2 -> QualifiedName.of(sourceParts.getFirst(), targetParts.getFirst(), targetParts.get(1));
+                default -> QualifiedName.of(targetParts.getFirst(), targetParts.get(1), targetParts.get(2));
+            });
+        }
+
+        private void addUnqualified(String kind, QualifiedName name)
+        {
+            addUnqualified(kind, name.toString());
+        }
+
+        private void addUnqualified(String kind, String name)
+        {
+            unqualifiedNameBuilder.put(kind, name);
+        }
+
+        private Map<String, Set<String>> unqualifiedNames()
+        {
+            return ImmutableMap.copyOf(Maps.transformValues(unqualifiedNameBuilder.build().asMap(), ImmutableSet::copyOf));
+        }
     }
 
     @JsonProperty
@@ -738,6 +1024,160 @@ public class TrinoQueryProperties
         return errorMessage;
     }
 
+    /// Names that cannot be qualified, because the request has no default catalog or schema for them, keyed by the kind
+    /// of reference: [UNQUALIFIED_CATALOG], [UNQUALIFIED_SCHEMA], [UNQUALIFIED_TABLE],
+    /// [UNQUALIFIED_FUNCTION], or [UNQUALIFIED_PROCEDURE]. Each name keeps the parts written in the SQL, in
+    /// the same form as [getTables()], and is empty when the statement names nothing, as in `SHOW TABLES`.
+    /// Trino can still resolve these names with its server defaults, so they are reported here instead of failing the
+    /// parsing, and they are not part of [getTables()], [getCatalogs()], or [getSchemas()]. An empty
+    /// map means that every reference Trino Gateway extracts is qualified. Single-part table function names are not
+    /// included, because Trino resolves them through the SQL path.
+    @JsonProperty
+    public Map<String, Set<String>> getUnqualifiedNames()
+    {
+        return unqualifiedNames;
+    }
+
+    /// For `EXECUTE` and `EXECUTE IMMEDIATE`, the statement in [#getBody()] with the `USING`
+    /// parameters bound in place of its parameter markers, formatted with Trino's [SqlFormatter]. Comments are
+    /// dropped and the formatting is normalized. Empty for other statements, when the number of parameters does not match
+    /// the markers, or when the bound statement cannot be written as SQL, as with `LIMIT ?` bound to an expression
+    /// that is not an integer literal.
+    @JsonProperty
+    public Optional<String> getBoundBody()
+    {
+        return boundBody;
+    }
+
+    /// Binds the USING parameters the way Trino does in `QueryPreparer` and `ParameterExtractor`: the markers
+    /// are numbered in the order they appear in the text, and their count must match the parameters. Trino keeps the
+    /// parameters apart from the statement, so the bound SQL is written here: the statement is formatted with
+    /// [SqlFormatter], which Trino keeps parseable back to the same tree, and each marker in the formatted SQL is
+    /// replaced with its parameter.
+    private Optional<String> bindParameters(SqlParser parser, Statement statement, List<Expression> values)
+    {
+        try {
+            List<Parameter> parameters = extractParameters(statement);
+            if (parameters.size() != values.size()) {
+                log.debug("Incorrect number of parameters: expected %s but found %s", parameters.size(), values.size());
+                return Optional.empty();
+            }
+            Set<Integer> ordinalKeys = extractOrdinalKeys(statement);
+            Map<Integer, String> boundValues = new HashMap<>();
+            for (int i = 0; i < parameters.size(); i++) {
+                Expression value = values.get(i);
+                String formattedValue = ExpressionFormatter.formatExpression(value);
+                // ORDER BY 2 and GROUP BY 2 name an output column, but Trino reads ORDER BY ? bound to 2 as the constant 2
+                if (ordinalKeys.contains(parameters.get(i).getId()) && value instanceof LongLiteral) {
+                    formattedValue = "CAST(%s AS bigint)".formatted(formattedValue);
+                }
+                boundValues.put(parameters.get(i).getId(), formattedValue);
+            }
+
+            String formatted = SqlFormatter.formatSql(statement);
+            List<Parameter> formattedParameters = extractParameters(parser.createStatement(formatted));
+            List<Integer> lineOffsets = new ArrayList<>();
+            lineOffsets.add(0);
+            for (int i = 0; i < formatted.length(); i++) {
+                if (formatted.charAt(i) == '\n') {
+                    lineOffsets.add(i + 1);
+                }
+            }
+            StringBuilder bound = new StringBuilder();
+            int copied = 0;
+            for (Parameter parameter : formattedParameters) {
+                NodeLocation location = parameter.getLocation().orElseThrow();
+                // The parser counts columns in code points, not in UTF-16 chars
+                int offset = formatted.offsetByCodePoints(lineOffsets.get(location.line() - 1), location.column() - 1);
+                String value = boundValues.get(parameter.getId());
+                if (formatted.charAt(offset) != '?' || value == null) {
+                    log.debug("Unexpected parameter marker in formatted statement at %s", location);
+                    return Optional.empty();
+                }
+                bound.append(formatted, copied, offset).append(value);
+                copied = offset + 1;
+            }
+            bound.append(formatted, copied, formatted.length());
+            String boundSql = bound.toString().stripTrailing();
+            parser.createStatement(boundSql);
+            return Optional.of(boundSql);
+        }
+        catch (ParsingException e) {
+            // LIMIT ? takes any constant in Trino, but LIMIT only accepts an integer literal in SQL
+            log.debug("Bound statement does not parse: %s", e.getMessage());
+            return Optional.empty();
+        }
+        catch (RuntimeException e) {
+            // boundBody is best effort, and a failure must not drop the other properties
+            log.debug(e, "Could not bind parameters");
+            return Optional.empty();
+        }
+    }
+
+    /// The parameter markers of a statement in the order they appear in the text, like Trino's `ParameterExtractor`.
+    private static List<Parameter> extractParameters(Statement statement)
+    {
+        List<Parameter> parameters = new ArrayList<>();
+        new DefaultTraversalVisitor<Void>()
+        {
+            @Override
+            protected Void visitParameter(Parameter node, Void context)
+            {
+                parameters.add(node);
+                return null;
+            }
+        }.process(statement, null);
+        parameters.sort(Comparator.comparing(
+                parameter -> parameter.getLocation().orElseThrow(),
+                Comparator.comparingInt(NodeLocation::line).thenComparingInt(NodeLocation::column)));
+        return parameters;
+    }
+
+    /// The ids of the parameter markers that Trino would read as an output column position if they were an integer
+    /// literal: the sort keys of the ORDER BY of a query and the expressions of a simple GROUP BY. A window or
+    /// aggregation ORDER BY takes no position.
+    private static Set<Integer> extractOrdinalKeys(Statement statement)
+    {
+        Set<Integer> keys = new HashSet<>();
+        new DefaultTraversalVisitor<Void>()
+        {
+            @Override
+            protected Void visitQuery(Query node, Void context)
+            {
+                node.getOrderBy().ifPresent(this::addSortKeys);
+                return super.visitQuery(node, null);
+            }
+
+            @Override
+            protected Void visitQuerySpecification(QuerySpecification node, Void context)
+            {
+                node.getOrderBy().ifPresent(this::addSortKeys);
+                return super.visitQuerySpecification(node, null);
+            }
+
+            @Override
+            protected Void visitSimpleGroupBy(SimpleGroupBy node, Void context)
+            {
+                for (Expression expression : node.getExpressions()) {
+                    if (expression instanceof Parameter parameter) {
+                        keys.add(parameter.getId());
+                    }
+                }
+                return super.visitSimpleGroupBy(node, null);
+            }
+
+            private void addSortKeys(OrderBy orderBy)
+            {
+                for (SortItem item : orderBy.getSortItems()) {
+                    if (item.getSortKey() instanceof Parameter parameter) {
+                        keys.add(parameter.getId());
+                    }
+                }
+            }
+        }.process(statement, null);
+        return keys;
+    }
+
     @JsonIgnore
     public Optional<String> getQueryId()
     {
@@ -811,8 +1251,7 @@ public class TrinoQueryProperties
         }
 
         @Override
-        public void serialize(Set<QualifiedName> qualifiedNames, JsonGenerator jsonGenerator, SerializerProvider serializerProvider)
-                throws IOException
+        public void serialize(Set<QualifiedName> qualifiedNames, JsonGenerator jsonGenerator, SerializationContext context)
         {
             jsonGenerator.writeArray(qualifiedNames.stream().map(QualifiedName::toString).toList().toArray(new String[0]), 0, qualifiedNames.size());
         }

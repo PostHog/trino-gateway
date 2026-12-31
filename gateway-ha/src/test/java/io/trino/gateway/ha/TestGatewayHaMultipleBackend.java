@@ -13,7 +13,6 @@
  */
 package io.trino.gateway.ha;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonCodec;
 import io.trino.client.QueryResults;
@@ -30,13 +29,15 @@ import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.trino.TrinoContainer;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
 import java.io.IOException;
@@ -51,9 +52,11 @@ import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
+import static io.trino.gateway.ha.util.TestcontainersUtils.createTrinoContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.testcontainers.utility.MountableFile.forClasspathResource;
 
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestGatewayHaMultipleBackend
 {
@@ -64,9 +67,16 @@ final class TestGatewayHaMultipleBackend
 
     private static final MediaType MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
 
-    private TrinoContainer adhocTrino;
-    private TrinoContainer scheduledTrino;
-    private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
+    @Container
+    private static final TrinoContainer ADHOC_TRINO = createTrinoContainer()
+            .withCopyFileToContainer(forClasspathResource("trino-config.properties"), "/etc/trino/config.properties");
+
+    @Container
+    private static final TrinoContainer SCHEDULED_TRINO = createTrinoContainer()
+            .withCopyFileToContainer(forClasspathResource("trino-config.properties"), "/etc/trino/config.properties");
+
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     public static String oauthInitiatePath = OAuth2GatewayCookie.OAUTH2_PATH;
     public static String oauthCallbackPath = oauthInitiatePath + "/callback";
@@ -84,16 +94,8 @@ final class TestGatewayHaMultipleBackend
     void setup()
             throws Exception
     {
-        adhocTrino = new TrinoContainer("trinodb/trino");
-        adhocTrino.withCopyFileToContainer(forClasspathResource("trino-config.properties"), "/etc/trino/config.properties");
-        adhocTrino.start();
-        scheduledTrino = new TrinoContainer("trinodb/trino");
-        scheduledTrino.withCopyFileToContainer(forClasspathResource("trino-config.properties"), "/etc/trino/config.properties");
-        scheduledTrino.start();
-        postgresql.start();
-
-        int backend1Port = adhocTrino.getMappedPort(8080);
-        int backend2Port = scheduledTrino.getMappedPort(8080);
+        int backend1Port = ADHOC_TRINO.getMappedPort(8080);
+        int backend2Port = SCHEDULED_TRINO.getMappedPort(8080);
 
         HaGatewayTestUtils.prepareMockBackend(customBackend, customBackendPort, "default custom response");
         customBackend.setDispatcher(new Dispatcher()
@@ -119,7 +121,7 @@ final class TestGatewayHaMultipleBackend
         });
 
         File testConfigFile =
-                HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "test-config-template.yml");
+                HaGatewayTestUtils.buildGatewayConfig(POSTGRESQL, routerPort, "test-config-template.yml");
 
         // Start Gateway
         String[] args = {testConfigFile.getAbsolutePath()};
@@ -163,8 +165,7 @@ final class TestGatewayHaMultipleBackend
                         .post(requestBody)
                         .addHeader("X-Trino-Routing-Group", "custom")
                         .build();
-        Response response2 = httpClient.newCall(request2).execute();
-        assertThat(response2.code()).isEqualTo(404);
+        assertThat(statusCode(httpClient, request2)).isEqualTo(404);
     }
 
     @Test
@@ -251,8 +252,7 @@ final class TestGatewayHaMultipleBackend
                 .url(queryResults.getNextUri().toURL())
                 .delete()
                 .build();
-        Response deleteResponse = httpClient.newCall(deleteRequest).execute();
-        assertThat(deleteResponse.code()).isBetween(200, 204);
+        assertThat(statusCode(httpClient, deleteRequest)).isBetween(200, 204);
     }
 
     @Test
@@ -302,14 +302,17 @@ final class TestGatewayHaMultipleBackend
                         .post(requestBody)
                         .addHeader("X-Trino-Routing-Group", "custom")
                         .build();
-        Response initiateResponse = httpClient.newCall(initiateRequest).execute();
-        assertThat(initiateResponse.header("set-cookie")).isNotEmpty();
+        String setCookie;
+        try (Response initiateResponse = httpClient.newCall(initiateRequest).execute()) {
+            setCookie = initiateResponse.header("set-cookie");
+        }
+        assertThat(setCookie).isNotEmpty();
 
         Request callbackRequest =
                 new Request.Builder()
                         .url("http://localhost:" + routerPort + oauthCallbackPath)
                         .post(requestBody)
-                        .addHeader("Cookie", initiateResponse.header("set-cookie"))
+                        .addHeader("Cookie", setCookie)
                         .build();
         Response callbackResponse = httpClient.newCall(callbackRequest).execute();
         assertThat(callbackResponse.body().string()).isEqualTo(oauthCallbackResponse);
@@ -318,11 +321,9 @@ final class TestGatewayHaMultipleBackend
                 new Request.Builder()
                         .url("http://localhost:" + routerPort + CUSTOM_LOGOUT)
                         .post(requestBody)
-                        .addHeader("Cookie", initiateResponse.header("set-cookie"))
+                        .addHeader("Cookie", setCookie)
                         .build();
-        Response logoutResponse = httpClient.newCall(logoutRequest).execute();
-
-        List<Cookie> cookies = Cookie.parseAll(logoutResponse.request().url(), logoutResponse.headers());
+        List<Cookie> cookies = executeForCookies(httpClient, logoutRequest);
         Optional<Cookie> cookie = cookies.stream().filter(c -> c.name().equals(OAuth2GatewayCookie.NAME)).findAny();
         assertThat(cookie).isNotEmpty();
         assertThat(cookie.orElseThrow().value()).isEqualTo("delete");
@@ -350,10 +351,7 @@ final class TestGatewayHaMultipleBackend
                         .post(requestBody)
                         .addHeader("X-Trino-Routing-Group", "custom")
                         .build();
-        Response initiateResponse = httpClient.newCall(initiateRequest).execute();
-        String cookieHeader = initiateResponse.header("set-cookie");
-        assertThat(cookieHeader).isNotEmpty();
-        List<Cookie> cookies = Cookie.parseAll(initiateResponse.request().url(), initiateResponse.headers());
+        List<Cookie> cookies = executeForCookies(httpClient, initiateRequest);
         Optional<Cookie> cookie = cookies.stream().filter(c -> c.name().equals(OAuth2GatewayCookie.NAME)).findAny();
         assertThat(cookie).isNotEmpty();
 
@@ -370,8 +368,7 @@ final class TestGatewayHaMultipleBackend
                         .post(requestBody)
                         .addHeader("Cookie", "%s=%s".formatted(tamperedCookie.getName(), tamperedCookie.getValue()))
                         .build();
-        Response callbackResponse = httpClient.newCall(callbackRequest).execute();
-        assertThat(callbackResponse.code()).isEqualTo(500);
+        assertThat(statusCode(httpClient, callbackRequest)).isEqualTo(500);
     }
 
     @Test
@@ -381,17 +378,14 @@ final class TestGatewayHaMultipleBackend
         Request livenessCheck = new Request.Builder()
                         .url("http://localhost:" + routerPort + "/trino-gateway/livez")
                         .build();
-        Response livenessResponse = httpClient.newCall(livenessCheck).execute();
-        assertThat(livenessResponse.code()).isEqualTo(200);
+        assertThat(statusCode(httpClient, livenessCheck)).isEqualTo(200);
 
         Request readinessCheck = new Request.Builder()
                 .url("http://localhost:" + routerPort + "/trino-gateway/readyz")
                 .build();
         for (int i = 0; i < 100; i++) {
-            try (Response readinessResponse = httpClient.newCall(readinessCheck).execute()) {
-                if (readinessResponse.code() == 200) {
-                    return;
-                }
+            if (statusCode(httpClient, readinessCheck) == 200) {
+                return;
             }
             sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
         }
@@ -412,10 +406,19 @@ final class TestGatewayHaMultipleBackend
         assertThat(body).contains("trino2_TrinoStatusHealthy");
     }
 
-    @AfterAll
-    void cleanup()
+    private static int statusCode(OkHttpClient client, Request request)
+            throws IOException
     {
-        adhocTrino.stop();
-        scheduledTrino.stop();
+        try (Response response = client.newCall(request).execute()) {
+            return response.code();
+        }
+    }
+
+    private static List<Cookie> executeForCookies(OkHttpClient client, Request request)
+            throws IOException
+    {
+        try (Response response = client.newCall(request).execute()) {
+            return Cookie.parseAll(response.request().url(), response.headers());
+        }
     }
 }

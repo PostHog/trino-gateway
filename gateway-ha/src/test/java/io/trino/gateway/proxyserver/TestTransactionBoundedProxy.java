@@ -114,7 +114,7 @@ class TestTransactionBoundedProxy
         proxy = mock(HttpClient.class);
         raw = SettableFuture.create();
         HttpResponseFuture<?> future = new TestingResponseFuture(raw);
-        doReturn(future).when(proxy).executeAsync(any(), any());
+        doReturn(future).when(proxy).executeAsync(any(), any(io.airlift.http.client.ResponseHandler.class));
         history = mock(QueryHistoryManager.class);
         handler = new ProxyRequestHandler(proxy, mock(io.trino.gateway.ha.router.RoutingManager.class), history, mock(OAuth2RoutingStore.class), config);
         handler.setTransactionAwareness(service);
@@ -165,7 +165,7 @@ class TestTransactionBoundedProxy
     void synchronousDispatchFailureRetainsUncertaintyAndReleasesCapacity()
     {
         RoutingTargetResponse target = resolve();
-        when(proxy.executeAsync(any(), any())).thenThrow(new IllegalStateException("synthetic queue rejection"));
+        when(proxy.executeAsync(any(), any(io.airlift.http.client.ResponseHandler.class))).thenThrow(new IllegalStateException("synthetic queue rejection"));
         assertThatThrownBy(() -> handler.getRequest(target.modifiedRequest(), mock(AsyncResponse.class), target.routingDestination()))
                 .isInstanceOf(IllegalStateException.class);
         verify(store).markUncertain(any(), eq(true));
@@ -246,6 +246,26 @@ class TestTransactionBoundedProxy
         raw.set(results());
         verify(store, timeout(1000)).recordResponse(eq(expected.id()), any());
         awaitAvailable();
+    }
+
+    @Test
+    void auxiliarySpooledRequestIsBufferedAndReportsAnUncertainOutcome()
+    {
+        // Auxiliary requests hold no lease, but still go through the bounded response handling
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getRequestURI()).thenReturn("/v1/spooled/download/token");
+        when(request.getProtocol()).thenReturn("HTTP/1.1");
+        when(request.getHeaderNames()).thenReturn(java.util.Collections.emptyEnumeration());
+        AsyncResponse client = mock(AsyncResponse.class);
+        handler.getRequest(request, client, new io.trino.gateway.ha.handler.schema.RoutingDestination(
+                "group", BACKEND.url(), java.net.URI.create(BACKEND.url() + "/v1/spooled/download/token"), BACKEND.url()));
+        verify(proxy, never()).executeStreaming(any());
+        raw.setException(new IllegalStateException("synthetic connection loss"));
+        ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+        verify(client, timeout(5000)).resume(failure.capture());
+        assertThat(((jakarta.ws.rs.WebApplicationException) failure.getValue()).getResponse().getEntity())
+                .isEqualTo("Backend request outcome is uncertain; the request was not reassigned");
     }
 
     private static void recycle(HttpServletRequest original)

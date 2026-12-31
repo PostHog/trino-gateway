@@ -1,12 +1,14 @@
 import { useContext, useEffect, useState } from "react";
 import styles from './history.module.scss';
 import Locale from "../locales";
-import { Button, Card, Form, Table, Tag, Modal, Typography, CodeHighlight } from "@douyinfe/semi-ui";
+import { Button, Card, Form, Table, Tag, Modal, Typography, CodeHighlight, Tooltip } from "@douyinfe/semi-ui";
+import { IconHelpCircle } from "@douyinfe/semi-icons";
 import Column from "@douyinfe/semi-ui/lib/es/table/Column";
 import { queryHistoryApi } from "../api/webapp/history";
-import { HistoryData, HistoryDetail } from "../types/history";
+import { HistoryData, HistoryDetail, QueryLinkType } from "../types/history";
 import { formatTimestamp } from "../utils/time";
 import { backendsApi } from "../api/webapp/cluster";
+import { getUIConfiguration } from "../api/webapp/login";
 import { Role, useAccessStore } from "../store";
 import { BackendData } from "../types/cluster";
 import { TimezoneContext } from "./TimezoneContext";
@@ -27,6 +29,7 @@ export function History() {
   const [modalVisible, setModalVisible] = useState(false);
   const [selectedText, setSelectedText] = useState<string>("");
   const [okText, setOkText] = useState("Copy to Clipboard");
+  const [queryLinkType, setQueryLinkType] = useState<QueryLinkType>("HASH_ROUTE");
 
   useEffect(() => {
     backendsApi({})
@@ -40,6 +43,15 @@ export function History() {
           mapping[backend.externalUrl] = backend.name;
         }
         setBackendMapping(mapping);
+      }).catch(() => { });
+  }, []);
+
+  useEffect(() => {
+    getUIConfiguration()
+      .then(config => {
+        if (config?.queryLinkType) {
+          setQueryLinkType(config.queryLinkType);
+        }
       }).catch(() => { });
   }, []);
 
@@ -63,8 +75,11 @@ export function History() {
   }
 
   const linkQueryRender = (text: string, record: HistoryDetail) => {
+    const href = queryLinkType === "HASH_ROUTE"
+      ? `${record.externalUrl}/ui/#/queries/${text}`
+      : `${record.externalUrl}/ui/query.html?${text}`;
     return (
-      <Text link={{ href: `${record.externalUrl}/ui/query.html?${text}`, target: '_blank' }} underline>{text}</Text>
+      <Text link={{ href, target: '_blank' }} underline>{text}</Text>
     );
   }
 
@@ -156,7 +171,17 @@ export function History() {
             render={routingGroupRender} />
           <Column title="Name" dataIndex="backendUrl" key="backendUrlName" render={(text: string) => <Text>{backendMapping[text]}</Text>} />
           <Column title="RoutedTo" dataIndex="externalUrl" key="externalUrl" render={linkRender} />
-          <Column title="User" dataIndex="user" key="user" />
+          <Column
+            title={
+              <span>
+                User{" "}
+                <Tooltip content={Locale.History.UserTip}>
+                  <IconHelpCircle size="small" />
+                </Tooltip>
+              </span>
+            }
+            dataIndex="user"
+            key="user" />
           <Column title="Source" dataIndex="source" key="source" />
           <Column title="QueryText" dataIndex="queryText" key="queryText" width={300} render={queryTextRender} />
           <Column title="SubmissionTime" dataIndex="captureTime" key="captureTime" render={timeRender} sorter={(a, b) => {

@@ -28,6 +28,10 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okio.Buffer;
+import okio.BufferedSink;
+import okio.GzipSink;
+import okio.Okio;
 import org.testcontainers.oracle.OracleContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
@@ -35,6 +39,7 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -71,6 +76,18 @@ public class HaGatewayTestUtils
                 .setResponseCode(200));
     }
 
+    public static Buffer gzip(String body)
+    {
+        Buffer buffer = new Buffer();
+        try (BufferedSink sink = Okio.buffer(new GzipSink(buffer))) {
+            sink.writeUtf8(body);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return buffer;
+    }
+
     public static File buildGatewayConfig(PostgreSQLContainer postgreSqlContainer, int routerPort, String configFile)
             throws Exception
     {
@@ -101,10 +118,8 @@ public class HaGatewayTestUtils
         return target;
     }
 
-    /**
-     * Supplies pooled Gateway settings without connecting to a database, so configuration-only
-     * tests still reach the validation rule they intend to exercise.
-     */
+    /// Supplies pooled Gateway settings without connecting to a database, so configuration-only
+    /// tests still reach the validation rule they intend to exercise.
     public static void configurePooledValidation(HaGatewayConfiguration configuration)
     {
         DataStoreConfiguration database = new DataStoreConfiguration();
@@ -168,8 +183,9 @@ public class HaGatewayTestUtils
                         .url("http://localhost:" + routerPort + "/entity?entityType=GATEWAY_BACKEND")
                         .post(requestBody)
                         .build();
-        Response response = httpClient.newCall(request).execute();
-        assertThat(response.isSuccessful()).isTrue();
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.isSuccessful()).isTrue();
+        }
         verifyTrinoStatus(routerPort, name);
     }
 

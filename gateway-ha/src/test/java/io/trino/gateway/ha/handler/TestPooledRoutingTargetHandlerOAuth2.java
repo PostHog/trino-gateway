@@ -16,6 +16,7 @@ package io.trino.gateway.ha.handler;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
 import io.trino.gateway.ha.router.OAuth2RoutingStore;
+import io.trino.gateway.ha.router.OAuth2RoutingUtils;
 import io.trino.gateway.ha.transaction.TransactionAwarenessService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.HttpMethod;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.TestInstance.Lifecycle;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,6 +40,11 @@ import static org.mockito.Mockito.when;
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestPooledRoutingTargetHandlerOAuth2
 {
+    private static final String AUTH_ID = "11111111-2222-3333-4444-555555555555";
+    private static final String AUTH_ID_HASH = "ab".repeat(32);
+    private static final String POLL_PIN_KEY = OAuth2RoutingUtils.pinKeyFromRequestPath("/oauth2/token/" + AUTH_ID).orElseThrow();
+    private static final String HASH_PIN_KEY = OAuth2RoutingUtils.pinKeyForAuthIdHash(AUTH_ID_HASH);
+
     private static RoutingTargetHandler handler(TransactionAwarenessService transactions, OAuth2RoutingStore store)
     {
         HaGatewayConfiguration config = new HaGatewayConfiguration();
@@ -67,14 +74,31 @@ final class TestPooledRoutingTargetHandlerOAuth2
     @Test
     void testUnknownExchangeNeverSelectsAnotherMember()
     {
-        TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
-        OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
-        when(store.findBackend("unknown")).thenReturn(Optional.empty());
-        HttpServletRequest request = oauthRequest("/oauth2/token/unknown");
-        assertThatThrownBy(() -> handler(transactions, store).resolveRouting(request))
-                .isInstanceOfSatisfying(WebApplicationException.class,
-                        failure -> assertThat(failure.getResponse().getStatus()).isEqualTo(200));
-        verify(transactions, never()).resolve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        // The second id is not one Trino mints, so it has no pin key at all
+        for (String authId : List.of(AUTH_ID, "malformed")) {
+            TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
+            OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
+            when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.empty());
+            HttpServletRequest request = oauthRequest("/oauth2/token/" + authId);
+            assertThatThrownBy(() -> handler(transactions, store).resolveRouting(request))
+                    .isInstanceOfSatisfying(WebApplicationException.class,
+                            failure -> assertThat(failure.getResponse().getStatus()).isEqualTo(200));
+            verify(transactions, never()).resolve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        }
+    }
+
+    @Test
+    void testMalformedBrowserLegNeverSelectsAnotherMember()
+    {
+        HttpServletRequest callback = oauthRequest("/oauth2/callback");
+        when(callback.getQueryString()).thenReturn("code=abc&state=" + stateJwt("short"));
+        for (HttpServletRequest request : List.of(callback, oauthRequest("/oauth2/token/initiate/short"))) {
+            TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
+            assertThatThrownBy(() -> handler(transactions, mock(OAuth2RoutingStore.class)).resolveRouting(request))
+                    .isInstanceOfSatisfying(WebApplicationException.class,
+                            failure -> assertThat(failure.getResponse().getStatus()).isEqualTo(401));
+            verify(transactions, never()).resolve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        }
     }
 
     @Test
@@ -82,11 +106,11 @@ final class TestPooledRoutingTargetHandlerOAuth2
     {
         TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
-        when(store.findBackend("authABC")).thenReturn(Optional.of("http://dead:8080"));
+        when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.of("http://dead:8080"));
         // No longer active and healthy (deactivated, unhealthy, or removed from the fleet).
         when(transactions.isPooledBackendAvailable(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("http://dead:8080"))).thenReturn(false);
 
-        HttpServletRequest request = oauthRequest("/oauth2/token/authABC");
+        HttpServletRequest request = oauthRequest("/oauth2/token/" + AUTH_ID);
 
         assertThatThrownBy(() -> handler(transactions, store).resolveRouting(request))
                 .isInstanceOfSatisfying(WebApplicationException.class, e -> {
@@ -96,7 +120,7 @@ final class TestPooledRoutingTargetHandlerOAuth2
                 });
 
         // The stale pin is dropped so the client's next attempt re-authenticates.
-        verify(store).removeBackend("authABC");
+        verify(store).removeBackend(POLL_PIN_KEY);
     }
 
     @Test
@@ -104,11 +128,11 @@ final class TestPooledRoutingTargetHandlerOAuth2
     {
         TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
-        when(store.findBackend("hashABC")).thenReturn(Optional.of("http://dead:8080"));
+        when(store.findBackend(HASH_PIN_KEY)).thenReturn(Optional.of("http://dead:8080"));
         // No longer active and healthy (deactivated, unhealthy, or removed from the fleet).
         when(transactions.isPooledBackendAvailable(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("http://dead:8080"))).thenReturn(false);
 
-        HttpServletRequest request = oauthRequest("/oauth2/token/initiate/hashABC");
+        HttpServletRequest request = oauthRequest("/oauth2/token/initiate/" + AUTH_ID_HASH);
 
         assertThatThrownBy(() -> handler(transactions, store).resolveRouting(request))
                 .isInstanceOfSatisfying(WebApplicationException.class, e ->
@@ -117,7 +141,7 @@ final class TestPooledRoutingTargetHandlerOAuth2
                         assertThat(e.getResponse().getStatus()).isEqualTo(401));
 
         // The stale pin is dropped so the client's next attempt re-authenticates.
-        verify(store).removeBackend("hashABC");
+        verify(store).removeBackend(HASH_PIN_KEY);
     }
 
     @Test
@@ -125,16 +149,16 @@ final class TestPooledRoutingTargetHandlerOAuth2
     {
         TransactionAwarenessService transactions = mock(TransactionAwarenessService.class);
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
-        when(store.findBackend("authXYZ")).thenReturn(Optional.of("http://live:8080"));
+        when(store.findBackend(POLL_PIN_KEY)).thenReturn(Optional.of("http://live:8080"));
         // Active and healthy -> route the in-flight handshake there.
         when(transactions.isPooledBackendAvailable(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("http://live:8080"))).thenReturn(true);
 
-        HttpServletRequest request = oauthRequest("/oauth2/token/authXYZ");
+        HttpServletRequest request = oauthRequest("/oauth2/token/" + AUTH_ID);
 
         RoutingTargetResponse response = handler(transactions, store).resolveRouting(request);
 
         assertThat(response.routingDestination().clusterHost()).isEqualTo("http://live:8080");
-        verify(store, never()).removeBackend("authXYZ");
+        verify(store, never()).removeBackend(POLL_PIN_KEY);
     }
 
     @Test
@@ -144,16 +168,16 @@ final class TestPooledRoutingTargetHandlerOAuth2
         OAuth2RoutingStore store = mock(OAuth2RoutingStore.class);
         // The callback carries no id in its path; it is pinned by the authIdHash inside the state JWT,
         // reusing the pin recorded for the initiate leg.
-        when(store.findBackend("hashHHH")).thenReturn(Optional.of("http://minting:8080"));
+        when(store.findBackend(HASH_PIN_KEY)).thenReturn(Optional.of("http://minting:8080"));
         when(transactions.isPooledBackendAvailable(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("http://minting:8080"))).thenReturn(true);
 
         HttpServletRequest request = oauthRequest("/oauth2/callback");
-        when(request.getQueryString()).thenReturn("code=abc&state=" + stateJwt("hashHHH"));
+        when(request.getQueryString()).thenReturn("code=abc&state=" + stateJwt(AUTH_ID_HASH));
 
         RoutingTargetResponse response = handler(transactions, store).resolveRouting(request);
 
         assertThat(response.routingDestination().clusterHost()).isEqualTo("http://minting:8080");
-        verify(store, never()).removeBackend("hashHHH");
+        verify(store, never()).removeBackend(HASH_PIN_KEY);
     }
 
     private static String stateJwt(String handlerState)

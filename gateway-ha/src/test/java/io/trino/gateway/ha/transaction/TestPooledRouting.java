@@ -83,11 +83,9 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/**
- * Pooled eligibility and bounded pre-dispatch reselection, wired end to end: a real
- * {@link TransactionAwarenessService} resolves real requests against a real PostgreSQL lifecycle
- * state. Only the coordinator HTTP probe and the backend registry are test doubles.
- */
+/// Pooled eligibility and bounded pre-dispatch reselection, wired end to end: a real
+/// {@link TransactionAwarenessService} resolves real requests against a real PostgreSQL lifecycle
+/// state. Only the coordinator HTTP probe and the backend registry are test doubles.
 @TestInstance(PER_CLASS)
 @Execution(SAME_THREAD)
 @Isolated
@@ -140,9 +138,9 @@ class TestPooledRouting
         schemaCreated = true;
         database = Jdbi.create(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema, username, password);
         for (String version : new String[] {
-                "V7__transaction_awareness.sql", "V8__backend_incarnation_history.sql", "V9__query_capabilities.sql",
-                "V10__drain_obligation_indexes.sql", "V11__cell_rollout_operations.sql", "V12__pool_member_lifecycle.sql",
-                "V13__pool_tenant_principals.sql", "V17__pool_canary_lead.sql", "V18__affinity_tenant_admissions.sql",
+                "V9__transaction_awareness.sql", "V10__backend_incarnation_history.sql", "V11__query_capabilities.sql",
+                "V12__drain_obligation_indexes.sql", "V13__cell_rollout_operations.sql", "V14__pool_member_lifecycle.sql",
+                "V15__pool_tenant_principals.sql", "V19__pool_canary_lead.sql", "V20__affinity_tenant_admissions.sql",
         }) {
             try (var migration = requireNonNull(getClass().getResourceAsStream("/postgresql/" + version))) {
                 String sql = new String(migration.readAllBytes(), StandardCharsets.UTF_8);
@@ -1324,9 +1322,7 @@ class TestPooledRouting
     // Helpers
     // --------------------------------------------------------------------------------------------
 
-    /**
-     * Resolves one request and releases its in-flight lease, as the proxy does after dispatch.
-     */
+    /// Resolves one request and releases its in-flight lease, as the proxy does after dispatch.
     private RoutingTargetResponse resolve()
     {
         RoutingTargetResponse response = resolveWithoutRelease();
@@ -1351,7 +1347,7 @@ class TestPooledRouting
     private void publishStats(List<ClusterStats> stats)
     {
         stats.forEach(sample -> when(routingManager.getClusterStats(sample.clusterId())).thenReturn(Optional.of(sample)));
-        service.observe(stats);
+        service.observeCycle(stats);
     }
 
     private void stats(String instanceId, int queued, int running, long reservedBytes, long maxBytes)
@@ -1364,9 +1360,7 @@ class TestPooledRouting
                 .build()));
     }
 
-    /**
-     * Rebuilds the service with the deny-only principal restriction enabled, and turns it on for the pool.
-     */
+    /// Rebuilds the service with the deny-only principal restriction enabled, and turns it on for the pool.
     private void enableTenantGate()
     {
         configureTenantIdentity();
@@ -1386,9 +1380,7 @@ class TestPooledRouting
         pool.setExcludedHostLabels(List.of("internal", "trino"));
     }
 
-    /**
-     * Publishes a tenant's authoritative principal set, as the controller does.
-     */
+    /// Publishes a tenant's authoritative principal set, as the controller does.
     private void publishPrincipals(String tenant, String warehouse, String... users)
     {
         List<String> principals = new java.util.ArrayList<>();
@@ -1472,9 +1464,7 @@ class TestPooledRouting
         return backend;
     }
 
-    /**
-     * Registers a pooled member and optionally certifies it into service.
-     */
+    /// Registers a pooled member and optionally certifies it into service.
     private void member(String instanceId, boolean active)
     {
         member(instanceId, active, "r-1");
@@ -1485,9 +1475,7 @@ class TestPooledRouting
         member(instanceId, active, revision, false);
     }
 
-    /**
-     * Registers a lead member, which serves only canary requests, and optionally certifies it into service.
-     */
+    /// Registers a lead member, which serves only canary requests, and optionally certifies it into service.
     private void lead(String instanceId, boolean active, String revision)
     {
         member(instanceId, active, revision, true);
@@ -1531,9 +1519,7 @@ class TestPooledRouting
         registerBackends();
     }
 
-    /**
-     * Sets the pool's canary build. The pool has lead slots for the leads the tests register.
-     */
+    /// Sets the pool's canary build. The pool has lead slots for the leads the tests register.
     private void canary(String canaryRevision)
     {
         pools.configurePool(
@@ -1549,9 +1535,7 @@ class TestPooledRouting
         pools.drainMember(POOL, instanceId, guard("op-drain-" + instanceId, "drain"), member.generation());
     }
 
-    /**
-     * Registers every member's backend with the legacy active flag false, as the real client does.
-     */
+    /// Registers every member's backend with the legacy active flag false, as the real client does.
     private void registerBackendsInactive()
     {
         List<ProxyBackendConfiguration> backends = pools.members(POOL).stream()

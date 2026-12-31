@@ -21,28 +21,65 @@ public interface OAuth2RoutingDao
     @SqlQuery(
             """
             SELECT backend_url FROM oauth2_routing
-            WHERE oauth_id = :oauthId
+            WHERE pin_key = :pinKey
             """)
-    String findBackendByOAuthId(String oauthId);
+    String findBackendByPinKey(String pinKey);
 
     @SqlUpdate(
             """
-            INSERT INTO oauth2_routing (oauth_id, backend_url, created)
-            VALUES (:oauthId, :backendUrl, :created)
+            INSERT INTO oauth2_routing (pin_key, backend_url, created)
+            VALUES (:pinKey, :backendUrl, :created)
             """)
-    void insert(String oauthId, String backendUrl, long created);
+    void insert(String pinKey, String backendUrl, long created);
 
     @SqlUpdate(
             """
             DELETE FROM oauth2_routing
-            WHERE oauth_id = :oauthId
+            WHERE pin_key = :pinKey
             """)
-    void delete(String oauthId);
+    void delete(String pinKey);
 
+    /// Deletes up to `batchSize` expired pins and returns the number of rows deleted.
     @SqlUpdate(
             """
             DELETE FROM oauth2_routing
             WHERE created < :created
+            ORDER BY created
+            LIMIT :batchSize
             """)
-    void deleteOldOAuth2Pins(long created);
+    int deleteOldPinsBatchMysql(long created, int batchSize);
+
+    /// PostgreSQL has no `LIMIT` on `DELETE`, so the keys come from a sub-select.
+    /// `SKIP LOCKED` lets sweeps on several gateway instances take different batches instead of
+    /// waiting on each other. `= ANY(ARRAY(...))` runs the sub-select once and deletes through the
+    /// primary key, where `IN (...)` can be planned as a join over a full scan of the table.
+    @SqlUpdate(
+            """
+            DELETE FROM oauth2_routing
+            WHERE pin_key = ANY(ARRAY(
+                SELECT pin_key FROM oauth2_routing
+                WHERE created < :created
+                ORDER BY created
+                LIMIT :batchSize
+                FOR UPDATE SKIP LOCKED
+            ))
+            """)
+    int deleteOldPinsBatchPostgres(long created, int batchSize);
+
+    /// Oracle has no `LIMIT` on `DELETE` and no `FOR UPDATE` in a sub-select, so
+    /// `ROWNUM` over an inline view ordered by `created` takes the oldest rows, read from the
+    /// `created` index without a sort.
+    @SqlUpdate(
+            """
+            DELETE FROM oauth2_routing
+            WHERE ROWID IN (
+                SELECT rid FROM (
+                    SELECT ROWID AS rid FROM oauth2_routing
+                    WHERE created < :created
+                    ORDER BY created
+                )
+                WHERE ROWNUM <= :batchSize
+            )
+            """)
+    int deleteOldPinsBatchOracle(long created, int batchSize);
 }

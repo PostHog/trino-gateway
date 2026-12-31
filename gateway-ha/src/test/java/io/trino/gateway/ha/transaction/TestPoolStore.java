@@ -13,7 +13,6 @@
  */
 package io.trino.gateway.ha.transaction;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.router.GatewayBackendManager;
 import io.trino.gateway.ha.transaction.PoolStore.Guard;
@@ -37,6 +36,7 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.JdbcDatabaseContainer;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -83,12 +83,10 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 import static org.mockito.Mockito.mock;
 
-/**
- * Pooled member lifecycle contract against a real PostgreSQL database.
- * <p>
- * {@code first} and {@code second} are independent store instances with their own connections,
- * standing in for two Gateway processes sharing one database. Concurrency assertions use both.
- */
+/// Pooled member lifecycle contract against a real PostgreSQL database.
+/// <p>
+/// {@code first} and {@code second} are independent store instances with their own connections,
+/// standing in for two Gateway processes sharing one database. Concurrency assertions use both.
 @TestInstance(PER_CLASS)
 @Execution(SAME_THREAD)
 @Isolated
@@ -139,9 +137,9 @@ class TestPoolStore
         fixtureUsername = username;
         fixturePassword = password;
         for (String version : new String[] {
-                "V7__transaction_awareness.sql", "V8__backend_incarnation_history.sql", "V9__query_capabilities.sql",
-                "V10__drain_obligation_indexes.sql", "V11__cell_rollout_operations.sql", "V12__pool_member_lifecycle.sql",
-                "V13__pool_tenant_principals.sql", "V17__pool_canary_lead.sql", "V18__affinity_tenant_admissions.sql",
+                "V9__transaction_awareness.sql", "V10__backend_incarnation_history.sql", "V11__query_capabilities.sql",
+                "V12__drain_obligation_indexes.sql", "V13__cell_rollout_operations.sql", "V14__pool_member_lifecycle.sql",
+                "V15__pool_tenant_principals.sql", "V19__pool_canary_lead.sql", "V20__affinity_tenant_admissions.sql",
         }) {
             try (var migration = requireNonNull(getClass().getResourceAsStream("/postgresql/" + version))) {
                 String sql = new String(migration.readAllBytes(), StandardCharsets.UTF_8);
@@ -656,6 +654,13 @@ class TestPoolStore
         assertThat(replay.replayed()).isTrue();
         assertThat(replay.leadSurge()).isEqualTo(2);
         assertThat(replay.canaryRevision()).isEqualTo("r-2");
+
+        // A result recorded before these fields existed can still be replayed.
+        database.useHandle(handle -> handle.execute(
+                "UPDATE pool_operation SET result = (result::jsonb - 'leadSurge' - 'leadInUse' - 'canaryServing' - 'canaryRevision')::json WHERE operation_id = 'op-canary'"));
+        PoolStore.PoolState olderReplay = second.configurePool(POOL, guard("op-canary", "configure"), spec, false);
+        assertThat(olderReplay.leadSurge()).isZero();
+        assertThat(olderReplay.canaryRevision()).isEmpty();
 
         // A spec that omits both fields clears them.
         PoolStore.PoolState cleared = first.configurePool(POOL, guard("op-cleared", "configure"), new PoolSpec("POOLED", 3, 3, 1, 1, "r-1", false), false);
@@ -2721,9 +2726,7 @@ class TestPoolStore
         return first.registerMember(POOL, guard("op-" + instanceId + "-register", "register"), registration(instanceId, configRevision, null, true));
     }
 
-    /**
-     * An active lead.
-     */
+    /// An active lead.
     private Member lead(String instanceId, String configRevision)
     {
         registerLead(instanceId, configRevision);

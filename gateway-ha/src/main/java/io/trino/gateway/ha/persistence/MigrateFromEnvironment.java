@@ -21,12 +21,10 @@ import java.util.Map;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/**
- * Runs the gateway database migrations against the PostgreSQL database named by
- * {@code DATABASE_URL} ({@code postgres://user:password@host[:port]/database}).
- * {@code GATEWAY_DB_SSLMODE} sets the JDBC sslmode and defaults to {@code require}.
- * Deployments run this class as the pre-sync migration job.
- */
+/// Runs the gateway database migrations against the PostgreSQL database named by
+/// {@code DATABASE_URL} ({@code postgres://user:password@host[:port]/database}).
+/// {@code GATEWAY_DB_SSLMODE} sets the JDBC sslmode and defaults to {@code require}.
+/// Deployments run this class as the pre-sync migration job.
 public final class MigrateFromEnvironment
 {
     private MigrateFromEnvironment() {}

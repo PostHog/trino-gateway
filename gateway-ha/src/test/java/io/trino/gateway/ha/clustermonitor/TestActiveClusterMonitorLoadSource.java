@@ -70,6 +70,66 @@ final class TestActiveClusterMonitorLoadSource
         }
     }
 
+    @Test
+    void inactivePoolMembersAreCheckedAndReportedTogether()
+            throws Exception
+    {
+        try (FakePrometheus prometheus = new FakePrometheus();
+                HttpClient client = new JettyHttpClient(new HttpClientConfig())) {
+            prometheus.vector("running", Map.of("b1", "3", "b2", "4"));
+            prometheus.vector("queued", Map.of("b1", "0", "b2", "0"));
+            MonitorConfiguration enriched = monitorConfiguration();
+            enriched.setLoadPrometheusUrl(prometheus.baseUrl());
+            enriched.setLoadRunningQueriesQuery("running");
+            enriched.setLoadQueuedQueriesQuery("queued");
+            for (MonitorConfiguration configuration : List.of(monitorConfiguration(), enriched)) {
+                GatewayBackendManager backends = mock(GatewayBackendManager.class);
+                when(backends.getAllBackends()).thenReturn(List.of(inactiveBackend("b1"), inactiveBackend("b2")));
+                PoolMonitoringScope scope = mock(PoolMonitoringScope.class);
+                when(scope.monitored(any())).thenAnswer(invocation -> invocation.getArgument(0));
+                when(scope.checksInactiveBackends()).thenReturn(true);
+                BlockingQueue<List<ClusterStats>> cycles = new LinkedBlockingQueue<>();
+                TrinoClusterStatsObserver observer = new TrinoClusterStatsObserver()
+                {
+                    @Override
+                    public void observe(List<ClusterStats> stats) {}
+
+                    @Override
+                    public void observeCycle(List<ClusterStats> stats)
+                    {
+                        cycles.add(stats);
+                    }
+                };
+                ActiveClusterMonitor monitor = new ActiveClusterMonitor(
+                        Set.of(observer),
+                        backends,
+                        configuration,
+                        backend -> ClusterStats.builder(backend.getName()).trinoStatus(TrinoStatus.HEALTHY).proxyTo(backend.getProxyTo()).build(),
+                        scope,
+                        new PrometheusClusterLoadSource(client, configuration));
+                monitor.start();
+                try {
+                    List<ClusterStats> cycle = cycles.poll(10, SECONDS);
+                    assertThat(cycle).extracting(ClusterStats::clusterId).containsExactlyInAnyOrder("b1", "b2");
+                    assertThat(cycle).allMatch(stats -> stats.trinoStatus() == TrinoStatus.HEALTHY);
+                    assertThat(cycle).allMatch(stats -> stats.externalLoad().isPresent() == (configuration == enriched));
+                }
+                finally {
+                    monitor.stop();
+                }
+            }
+        }
+    }
+
+    private static ProxyBackendConfiguration inactiveBackend(String name)
+    {
+        ProxyBackendConfiguration backend = new ProxyBackendConfiguration();
+        backend.setName(name);
+        backend.setProxyTo("http://" + name + ".example.test");
+        backend.setActive(false);
+        return backend;
+    }
+
     private static ClusterStats firstObservation(MonitorConfiguration configuration, PrometheusClusterLoadSource source)
             throws Exception
     {

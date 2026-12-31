@@ -19,11 +19,9 @@ import java.util.OptionalLong;
 
 import static java.util.Objects.requireNonNull;
 
-/**
- * Load of one backend from an external load source for pooled routing. When it is present,
- * pooled routing uses only these values, and ignores the load fields of the monitor. An
- * empty value is not known. Other consumers of {@link ClusterStats} do not read it.
- */
+/// Load of one backend from an external load source for pooled routing. When it is present,
+/// pooled routing uses only these values, and ignores the load fields of the monitor. An
+/// empty value is not known. Other consumers of {@link ClusterStats} do not read it.
 public record ExternalLoad(
         OptionalInt queuedQueryCount,
         OptionalInt runningQueryCount,

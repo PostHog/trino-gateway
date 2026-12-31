@@ -22,11 +22,14 @@ import io.trino.gateway.ha.config.MonitorConfiguration;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 
 import java.net.URI;
+import java.util.Optional;
 
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.JsonResponseHandler.createJsonResponseHandler;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.trino.gateway.ha.clustermonitor.MonitorUtils.logHealthCheckError;
+import static io.trino.gateway.ha.clustermonitor.MonitorUtils.logHealthCheckWarning;
 import static io.trino.gateway.ha.clustermonitor.MonitorUtils.shouldRetry;
 import static java.util.Objects.requireNonNull;
 
@@ -47,43 +50,46 @@ public class ClusterStatsInfoApiMonitor
     @Override
     public ClusterStats monitor(ProxyBackendConfiguration backend)
     {
-        return ClusterStats.builder(backend.getName()).trinoStatus(checkStatus(backend.getProxyTo()))
+        Optional<ServerInfo> serverInfo = checkStatus(backend);
+        return ClusterStats.builder(backend.getName())
+                .trinoStatus(serverInfo.map(info -> info.starting() ? TrinoStatus.PENDING : TrinoStatus.HEALTHY).orElse(TrinoStatus.UNHEALTHY))
+                .coordinatorId(serverInfo.map(ServerInfo::coordinatorId).orElse(null))
                 .proxyTo(backend.getProxyTo())
                 .externalUrl(backend.getExternalUrl())
                 .routingGroup(backend.getRoutingGroup()).build();
     }
 
-    private TrinoStatus checkStatus(String baseUrl)
+    private Optional<ServerInfo> checkStatus(ProxyBackendConfiguration backend)
     {
-        return checkStatus(baseUrl, retries);
+        return checkStatus(backend, retries);
     }
 
-    private TrinoStatus checkStatus(String baseUrl, int retriesRemaining)
+    private Optional<ServerInfo> checkStatus(ProxyBackendConfiguration backend, int retriesRemaining)
     {
         Request request = prepareGet()
-                .setUri(uriBuilderFrom(URI.create(baseUrl)).appendPath("/v1/info").build())
+                .setUri(uriBuilderFrom(URI.create(backend.getProxyTo())).appendPath("/v1/info").build())
+                .setFollowRedirects(false)
                 .build();
         try {
-            ServerInfo serverInfo = client.execute(request, SERVER_INFO_JSON_RESPONSE_HANDLER);
-            return serverInfo.starting() ? TrinoStatus.PENDING : TrinoStatus.HEALTHY;
+            return Optional.of(client.execute(request, SERVER_INFO_JSON_RESPONSE_HANDLER));
         }
         catch (UnexpectedResponseException e) {
             if (shouldRetry(e.getStatusCode())) {
                 if (retriesRemaining > 0) {
-                    log.warn("Retrying health check on error: %s, ", e.toString());
-                    return checkStatus(baseUrl, retriesRemaining - 1);
+                    logHealthCheckWarning(log, backend, "Retrying health check on error: %s, ".formatted(e.toString()));
+                    return checkStatus(backend, retriesRemaining - 1);
                 }
                 else {
-                    log.error("Encountered error %s, no retries remaining", e.toString());
+                    logHealthCheckError(log, backend, "Encountered error %s, no retries remaining".formatted(e.toString()));
                 }
             }
             else {
-                log.error(e, "Health check failed with non-retryable response. %s", e.toString());
+                logHealthCheckError(log, backend, e, "Health check failed with non-retryable response. %s".formatted(e.toString()));
             }
         }
         catch (Exception e) {
-            log.error(e, "Exception checking %s for health", request.getUri());
+            logHealthCheckError(log, backend, e, "Exception checking %s for health".formatted(request.getUri()));
         }
-        return TrinoStatus.UNHEALTHY;
+        return Optional.empty();
     }
 }

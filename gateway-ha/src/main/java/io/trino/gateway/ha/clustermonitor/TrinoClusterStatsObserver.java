@@ -17,5 +17,10 @@ import java.util.List;
 
 public interface TrinoClusterStatsObserver
 {
+    /// Receives stats as they become available. A call can hold only some of the backends.
     void observe(List<ClusterStats> stats);
+
+    /// Receives the stats of every backend reported in a monitoring cycle, once at the end of the
+    /// cycle and after the same stats were passed to [#observe(List)].
+    default void observeCycle(List<ClusterStats> stats) {}
 }

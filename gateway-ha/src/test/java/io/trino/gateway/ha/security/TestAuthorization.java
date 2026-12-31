@@ -13,10 +13,6 @@
  */
 package io.trino.gateway.ha.security;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import com.google.common.collect.ImmutableList;
 import io.trino.gateway.ha.HaGatewayLauncher;
 import io.trino.gateway.ha.HaGatewayTestUtils;
@@ -29,24 +25,33 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestAuthorization
 {
     private static final OkHttpClient httpClient = new OkHttpClient();
     private static final ObjectMapper objectMapper = new ObjectMapper();
-    private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     int routerPort = 22000 + (int) (Math.random() * 1000);
 
@@ -54,8 +59,7 @@ final class TestAuthorization
     void setup()
             throws Exception
     {
-        postgresql.start();
-        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "auth/auth-test-config.yml");
+        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(POSTGRESQL, routerPort, "auth/auth-test-config.yml");
         String[] args = {testConfigFile.getAbsolutePath()};
         HaGatewayLauncher.main(args);
     }
@@ -87,6 +91,89 @@ final class TestAuthorization
 
         List<String> userRoleList = getRoles("user1:password_user1");
         assertThat(userRoleList).containsAll(ImmutableList.of("USER", "API"));
+    }
+
+    @Test
+    void testManagementResourcesRequireAdminOrApiRole()
+            throws IOException
+    {
+        for (String path : ImmutableList.of("/metrics", "/v1/jmx/mbean")) {
+            assertThat(getStatusCode(path, Optional.empty())).isEqualTo(403);
+            assertThat(getStatusCode(path, Optional.of("unknown:unknown"))).isEqualTo(403);
+            assertThat(getStatusCode(path, Optional.of("user2:password_user2"))).isEqualTo(403);
+            assertThat(getStatusCode(path, Optional.of("admin1:admin1_password"))).isEqualTo(200);
+            assertThat(getStatusCode(path, Optional.of("user1:password_user1"))).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void testPublicResourcesNeedNoAuthentication()
+            throws IOException
+    {
+        assertThat(getStatusCode("/trino-gateway/livez", Optional.empty())).isEqualTo(200);
+    }
+
+    private int getStatusCode(String path, Optional<String> credentials)
+            throws IOException
+    {
+        Request.Builder builder = new Request.Builder()
+                .url("http://localhost:" + routerPort + path)
+                .get();
+        credentials.ifPresent(value -> builder.addHeader("Authorization", basicAuthorization(value)));
+        try (Response response = httpClient.newCall(builder.build()).execute()) {
+            return response.code();
+        }
+    }
+
+    @Test
+    void testFormLogin()
+            throws IOException
+    {
+        assertThat(login("admin1", "admin1_password")).isEqualTo(200);
+        assertThat(login("admin1", "wrong_password")).isEqualTo(403);
+        assertThat(login("unknown", "admin1_password")).isEqualTo(403);
+        assertThat(login("{\"username\":null,\"password\":\"admin1_password\"}")).isEqualTo(403);
+        assertThat(login("{\"username\":\"admin1\"}")).isEqualTo(403);
+        assertThat(login("null")).isEqualTo(403);
+    }
+
+    private int login(String username, String password)
+            throws IOException
+    {
+        return login(objectMapper.writeValueAsString(Map.of("username", username, "password", password)));
+    }
+
+    private int login(String body)
+            throws IOException
+    {
+        Request request = new Request.Builder()
+                .url("http://localhost:" + routerPort + "/login")
+                .post(RequestBody.create(body, MediaType.parse("application/json; charset=utf-8")))
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            return response.code();
+        }
+    }
+
+    private static String basicAuthorization(String credentials)
+    {
+        return "Basic " + Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    @Test
+    void testMissingRole()
+            throws IOException
+    {
+        // user1 has the USER and API roles, but saving a Trino cluster in the web UI requires ADMIN
+        Request request = new Request.Builder()
+                .url("http://localhost:" + routerPort + "/webapp/saveBackend")
+                .post(RequestBody.create("{}", MediaType.parse("application/json; charset=utf-8")))
+                .addHeader("Authorization", basicAuthorization("user1:password_user1"))
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(403);
+            assertThat(objectMapper.readTree(response.body().string()).get("code").asInt()).isEqualTo(403);
+        }
     }
 
     @Test

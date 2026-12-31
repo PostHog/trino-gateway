@@ -13,23 +13,19 @@
  */
 package io.trino.gateway.ha.handler;
 
-/**
- * Keeps catalog properties out of the query text the Gateway records. A {@code CREATE CATALOG}
- * statement carries connector configuration, typically including a password, and the Gateway
- * stores each query's text in its history and writes it to logs. Text that may hold such a
- * statement is recorded as a fixed placeholder instead. The request forwarded to Trino is never
- * changed.
- */
+/// Keeps catalog properties out of the query text the Gateway records. A {@code CREATE CATALOG}
+/// statement carries connector configuration, typically including a password, and the Gateway
+/// stores each query's text in its history and writes it to logs. Text that may hold such a
+/// statement is recorded as a fixed placeholder instead. The request forwarded to Trino is never
+/// changed.
 public final class QueryTextRedaction
 {
     public static final String REDACTED_STATEMENT = "<statement redacted: it may define catalog properties>";
 
     private QueryTextRedaction() {}
 
-    /**
-     * The text to record for a query: the text itself, or the placeholder when it may define
-     * catalog properties.
-     */
+    /// The text to record for a query: the text itself, or the placeholder when it may define
+    /// catalog properties.
     public static String recordedText(String text)
     {
         if (text == null || !mayDefineCatalogProperties(text)) {
@@ -38,12 +34,10 @@ public final class QueryTextRedaction
         return REDACTED_STATEMENT;
     }
 
-    /**
-     * True if the word CREATE is followed anywhere later by the word CATALOG. It is applied to the
-     * whole text, string literals, comments and request JSON included, so that it also sees a
-     * statement executed from a string, and it errs on the side of matching. One linear pass,
-     * since any client can send text to this check.
-     */
+    /// True if the word CREATE is followed anywhere later by the word CATALOG. It is applied to the
+    /// whole text, string literals, comments and request JSON included, so that it also sees a
+    /// statement executed from a string, and it errs on the side of matching. One linear pass,
+    /// since any client can send text to this check.
     public static boolean mayDefineCatalogProperties(String text)
     {
         int length = text.length();

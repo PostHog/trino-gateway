@@ -13,7 +13,9 @@
  */
 package io.trino.gateway.ha.clustermonitor;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.common.collect.ImmutableMap;
+import jakarta.annotation.Nullable;
 
 import java.util.Map;
 import java.util.Optional;
@@ -34,7 +36,9 @@ public record ClusterStats(
         Map<String, Integer> userQueuedCount,
         OptionalLong reservedQueryMemoryBytes,
         OptionalLong maxQueryMemoryBytes,
-        Optional<ExternalLoad> externalLoad)
+        Optional<ExternalLoad> externalLoad,
+        // Used only for routing unknown query IDs, and not published by the backend state endpoints
+        @JsonIgnore @Nullable String coordinatorId)
 {
     public ClusterStats
     {
@@ -58,7 +62,8 @@ public record ClusterStats(
                 .proxyTo(proxyTo)
                 .externalUrl(externalUrl)
                 .routingGroup(routingGroup)
-                .externalLoad(externalLoad);
+                .externalLoad(externalLoad)
+                .coordinatorId(coordinatorId);
         builder.userQueuedCount = userQueuedCount;
         builder.reservedQueryMemoryBytes = reservedQueryMemoryBytes;
         builder.maxQueryMemoryBytes = maxQueryMemoryBytes;
@@ -79,6 +84,7 @@ public record ClusterStats(
         private OptionalLong reservedQueryMemoryBytes = OptionalLong.empty();
         private OptionalLong maxQueryMemoryBytes = OptionalLong.empty();
         private Optional<ExternalLoad> externalLoad = Optional.empty();
+        private String coordinatorId;
 
         private Builder(String clusterId)
         {
@@ -151,6 +157,12 @@ public record ClusterStats(
             return this;
         }
 
+        public Builder coordinatorId(@Nullable String coordinatorId)
+        {
+            this.coordinatorId = coordinatorId;
+            return this;
+        }
+
         public ClusterStats build()
         {
             return new ClusterStats(
@@ -165,7 +177,8 @@ public record ClusterStats(
                     userQueuedCount,
                     reservedQueryMemoryBytes,
                     maxQueryMemoryBytes,
-                    externalLoad);
+                    externalLoad,
+                    coordinatorId);
         }
     }
 }

@@ -13,8 +13,11 @@
  */
 package io.trino.gateway.proxyserver;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ListMultimap;
 import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -24,9 +27,11 @@ import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.StaticBodyGenerator;
+import io.airlift.http.client.StreamingResponse;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
+import io.trino.gateway.ha.config.ProxyBackendConfiguration;
 import io.trino.gateway.ha.config.ProxyResponseConfiguration;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
 import io.trino.gateway.ha.router.GatewayCookie;
@@ -44,14 +49,24 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.HttpMethod;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.CompletionCallback;
 import jakarta.ws.rs.core.NewCookie;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.StreamingOutput;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -59,7 +74,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.net.HttpHeaders.CONNECTION;
+import static com.google.common.net.HttpHeaders.CONTENT_LENGTH;
 import static com.google.common.net.HttpHeaders.WWW_AUTHENTICATE;
 import static com.google.common.util.concurrent.Futures.addCallback;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
@@ -77,17 +95,21 @@ import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.Request.Builder.preparePut;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
+import static io.trino.gateway.ha.handler.HttpUtils.SPOOLED_BACKEND_PARAMETER;
 import static io.trino.gateway.ha.handler.HttpUtils.TRINO_REQUEST_USER;
+import static io.trino.gateway.ha.handler.HttpUtils.V1_SPOOLED_PATH;
 import static io.trino.gateway.ha.handler.ProxyUtils.SOURCE_HEADER;
 import static io.trino.gateway.ha.handler.QueryTextRedaction.recordedText;
 import static jakarta.ws.rs.core.MediaType.TEXT_PLAIN_TYPE;
 import static jakarta.ws.rs.core.Response.Status.BAD_GATEWAY;
 import static jakarta.ws.rs.core.Response.Status.OK;
+import static jakarta.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE;
 import static jakarta.ws.rs.core.Response.Status.UNAUTHORIZED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Collections.list;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class ProxyRequestHandler
 {
@@ -96,6 +118,15 @@ public class ProxyRequestHandler
     private static final List<String> PRESERVED_HEADERS_TO_SKIP = List.of(
             "Accept-Encoding",
             "Host");
+    // Hop-by-hop headers apply only to a single connection and must not be forwarded by a proxy (RFC 9110 section 7.6.1)
+    private static final Set<String> HOP_BY_HOP_HEADERS = ImmutableSet.of(
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade");
 
     private final Duration asyncTimeout;
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("proxy-%s"));
@@ -219,12 +250,20 @@ public class ProxyRequestHandler
 
             setupRequestHeaders(servletRequest, requestBuilder);
 
-            ImmutableList.Builder<NewCookie> cookieBuilder = ImmutableList.builder();
-            cookieBuilder.addAll(getOAuth2GatewayCookie(remoteUri, servletRequest));
-
             Request request = requestBuilder
                     .setFollowRedirects(false)
                     .build();
+
+            // Gateway cookies are not used for spooled segments, so do not parse or verify them.
+            // The client request path is checked, because the backend URI starts with any base path of proxyTo.
+            // Pooled routing asks Trino for inline results and keeps its bounded response handling on every path.
+            if (!pooledRouting && servletRequest.getRequestURI().startsWith(V1_SPOOLED_PATH + "/")) {
+                streamSpooledResponse(request, asyncResponse);
+                return;
+            }
+
+            ImmutableList.Builder<NewCookie> cookieBuilder = ImmutableList.builder();
+            cookieBuilder.addAll(getOAuth2GatewayCookie(remoteUri, servletRequest));
 
             if (context != null) {
                 performBoundedRequest(routingDestination, context, asyncResponse, requestBuilder, cookieBuilder);
@@ -249,18 +288,25 @@ public class ProxyRequestHandler
                         }, directExecutor());
             }
 
-            if (statementPaths.stream().anyMatch(request.getUri().getPath()::startsWith) && request.getMethod().equals(HttpMethod.POST)) {
-                Optional<String> username = ((TrinoRequestUser) servletRequest.getAttribute(TRINO_REQUEST_USER)).getUser();
-                future = future.transform(response -> recordBackendForQueryId(request, response, username, routingDestination), executor);
-                if (includeClusterInfoInResponse) {
-                    cookieBuilder.add(new NewCookie.Builder("trinoClusterHost").value(remoteUri.getHost()).build());
+            // As above, the client request path is checked, because the backend URI starts with any base path of proxyTo
+            if (statementPaths.stream().anyMatch(servletRequest.getRequestURI()::startsWith)) {
+                if (request.getMethod().equals(HttpMethod.POST)) {
+                    Optional<String> username = ((TrinoRequestUser) servletRequest.getAttribute(TRINO_REQUEST_USER)).getUser();
+                    future = future.transform(response -> recordBackendForQueryId(request, response, username, routingDestination), executor);
+                    if (includeClusterInfoInResponse) {
+                        cookieBuilder.add(new NewCookie.Builder("trinoClusterHost").value(remoteUri.getHost()).build());
+                    }
+                }
+                // Spooled segments appear in any statement response, not only the one to the initial POST
+                if (!pooledRouting) {
+                    future = future.transform(response -> rewriteSpooledSegmentUris(response, routingDestination.clusterHost()), executor);
                 }
             }
 
             setupAsyncResponse(
                     asyncResponse,
-                    future.transform(response -> buildResponse(response, cookieBuilder.build()), executor)
-                            .catching(ProxyException.class, e -> handleProxyException(request, e), directExecutor()));
+                    future.transform(response -> buildResponse(response, cookieBuilder.build(), request.getMethod().equals(HttpMethod.HEAD)), executor)
+                            .catching(ProxyException.class, e -> handleProxyException(request, e, routingDestination), executor));
         }
         catch (RuntimeException failure) {
             if (context != null && !context.isCompletionManaged()) {
@@ -335,7 +381,7 @@ public class ProxyRequestHandler
                                 cookieBuilder.add(new NewCookie.Builder("trinoClusterHost").value(request.getUri().getHost()).build());
                             }
                         }
-                        return buildResponse(recorded, cookieBuilder.build());
+                        return buildResponse(recorded, cookieBuilder.build(), request.getMethod().equals(HttpMethod.HEAD));
                     });
                     completed.set(result);
                 }
@@ -365,6 +411,50 @@ public class ProxyRequestHandler
                         .entity("Transaction-aware response deadline expired; outcome processing remains bounded and retained").build());
     }
 
+    /// Streams a spooled segment from the backend to the client instead of buffering it.
+    /// [HttpClient#executeStreaming] is used rather than [HttpClient#executeAsync]
+    /// because it is not subject to the HTTP client's max content length, and because the
+    /// returned response stays open until it is closed by the caller. Segments can be larger
+    /// than the buffering limits, and buffering one blocks the client for the whole download,
+    /// during which it cannot poll the statement endpoint that keeps the query alive.
+    private void streamSpooledResponse(Request request, AsyncResponse asyncResponse)
+    {
+        // The timeout only applies while the response is suspended, that is until the
+        // backend response headers arrive; it never interrupts a transfer in progress.
+        asyncResponse.setTimeoutHandler(response -> response.resume(timeoutResponse()));
+        asyncResponse.setTimeout(asyncTimeout.toMillis(), MILLISECONDS);
+
+        executor.execute(() -> {
+            StreamingResponse streamingResponse = null;
+            try {
+                streamingResponse = httpClient.executeStreaming(request);
+                // Jersey may write the entity after resume() returns, on another thread, so
+                // the backend response must only be closed once writing has completed or failed
+                StreamingResponse backendResponse = streamingResponse;
+                asyncResponse.register((CompletionCallback) _ -> backendResponse.close());
+
+                Response.ResponseBuilder builder = Response.status(backendResponse.getStatusCode())
+                        .entity((StreamingOutput) output -> backendResponse.getInputStream().transferTo(output));
+                // Content-Length is kept, because the bytes are copied unchanged:
+                // when the HTTP client decodes a gzip body, it removes Content-Length itself.
+                copyEndToEndHeaders(backendResponse.getHeaders(), builder, true);
+                if (!asyncResponse.resume(builder.build())) {
+                    // Already resumed by the timeout handler, so the completion callback may never fire
+                    backendResponse.close();
+                }
+            }
+            catch (RuntimeException e) {
+                log.warn(e, "Proxy request failed: %s %s", request.getMethod(), redactUriForLog(request.getUri()));
+                if (streamingResponse != null) {
+                    streamingResponse.close();
+                }
+                if (!asyncResponse.isDone()) {
+                    asyncResponse.resume(badGatewayResponse("Request to remote Trino server failed"));
+                }
+            }
+        });
+    }
+
     private ImmutableList<NewCookie> getOAuth2GatewayCookie(URI remoteUri, HttpServletRequest servletRequest)
     {
         if (cookiesEnabled) {
@@ -392,22 +482,53 @@ public class ProxyRequestHandler
         return "%s://%s".formatted(remoteUri.getScheme(), remoteUri.getAuthority());
     }
 
-    private Response buildResponse(ProxyResponse response, ImmutableList<NewCookie> cookie)
+    private Response buildResponse(ProxyResponse response, ImmutableList<NewCookie> cookie, boolean headRequest)
     {
         Response.ResponseBuilder builder = Response.status(response.statusCode()).entity(response.body());
-        response.headers().forEach((headerName, value) -> builder.header(headerName.toString(), value));
+        // The body is re-framed from the buffered entity, so the backend's framing headers
+        // no longer describe it. Forwarding them produces responses with a stale Content-Length
+        // or with both Content-Length and Transfer-Encoding, which strict clients reject.
+        // A HEAD response has no body, so its Content-Length is the size of the resource and is kept.
+        copyEndToEndHeaders(response.headers(), builder, headRequest);
         cookie.forEach(builder::cookie);
         return builder.build();
+    }
+
+    private static void copyEndToEndHeaders(ListMultimap<HeaderName, String> headers, Response.ResponseBuilder builder, boolean keepContentLength)
+    {
+        // Headers named in the Connection header are hop-by-hop as well (RFC 9110 section 7.6.1).
+        Set<String> connectionOptions = headers.get(HeaderName.of(CONNECTION)).stream()
+                .flatMap(value -> Splitter.on(',').trimResults().omitEmptyStrings().splitToStream(value))
+                .map(option -> option.toLowerCase(Locale.ENGLISH))
+                .collect(toImmutableSet());
+        headers.forEach((headerName, value) -> {
+            String name = headerName.toString().toLowerCase(Locale.ENGLISH);
+            boolean skip = HOP_BY_HOP_HEADERS.contains(name)
+                    || connectionOptions.contains(name)
+                    || (name.equals("content-length") && !keepContentLength);
+            if (!skip) {
+                builder.header(headerName.toString(), value);
+            }
+        });
     }
 
     private void setupAsyncResponse(AsyncResponse asyncResponse, ListenableFuture<Response> future)
     {
         bindAsyncResponse(asyncResponse, future, executor)
-                .withTimeout(asyncTimeout, () -> Response
-                        .status(BAD_GATEWAY)
-                        .type(TEXT_PLAIN_TYPE)
-                        .entity("Request to remote Trino server timed out after" + asyncTimeout)
-                        .build());
+                .withTimeout(asyncTimeout, this::timeoutResponse);
+    }
+
+    private Response timeoutResponse()
+    {
+        return badGatewayResponse("Request to remote Trino server timed out after " + asyncTimeout);
+    }
+
+    private static Response badGatewayResponse(String message)
+    {
+        return Response.status(BAD_GATEWAY)
+                .type(TEXT_PLAIN_TYPE)
+                .entity(message)
+                .build();
     }
 
     private FluentFuture<ProxyResponse> executeHttp(Request request)
@@ -415,32 +536,66 @@ public class ProxyRequestHandler
         return FluentFuture.from(httpClient.executeAsync(request, new ProxyResponseHandler(proxyResponseConfiguration, transactionAwareness != null && transactionAwareness.isEnabled())));
     }
 
-    private static Response handleProxyException(Request request, ProxyException e)
+    @VisibleForTesting
+    Response handleProxyException(Request request, ProxyException e, RoutingDestination routingDestination)
     {
-        log.warn(e, "Proxy request failed: %s %s", request.getMethod(), request.getUri());
+        Optional<String> inactiveBackend = findInactiveUnhealthyBackendName(routingDestination.clusterHost());
+        if (inactiveBackend.isPresent()) {
+            log.debug(e, "Proxy request failed, backend is inactive and unreachable: %s %s", request.getMethod(), redactUriForLog(request.getUri()));
+            throw serviceUnavailable("Backend cluster %s is inactive and unreachable".formatted(inactiveBackend.get()));
+        }
+        log.warn(e, "Proxy request failed: %s %s", request.getMethod(), redactUriForLog(request.getUri()));
         throw badRequest(e.getMessage());
     }
 
-    private static WebApplicationException badRequest(String message)
+    private Optional<String> findInactiveUnhealthyBackendName(String clusterHost)
     {
-        throw new WebApplicationException(
-                Response.status(Response.Status.BAD_GATEWAY)
+        try {
+            return routingManager.findInactiveUnhealthyBackendName(clusterHost);
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to look up backend state for %s", clusterHost);
+            return Optional.empty();
+        }
+    }
+
+    /// Redacts the OAuth2 handshake id (`authId`, `authIdHash`, `state`) from the
+    /// URI. The backend URI has the `proxyTo` base path before Trino's own path, so
+    /// [OAuth2RoutingUtils#redactForLog] matches the OAuth2 segments anywhere in the path.
+    @VisibleForTesting
+    static String redactUriForLog(URI uri)
+    {
+        return "%s://%s%s".formatted(uri.getScheme(), uri.getAuthority(), OAuth2RoutingUtils.redactForLog(uri.getPath(), uri.getQuery()));
+    }
+
+    private static WebApplicationException serviceUnavailable(String message)
+    {
+        return new WebApplicationException(
+                Response.status(SERVICE_UNAVAILABLE)
                         .type(TEXT_PLAIN_TYPE)
                         .entity(message)
                         .build());
     }
 
-    private ProxyResponse recordBackendForQueryId(
+    private static WebApplicationException badRequest(String message)
+    {
+        throw new WebApplicationException(badGatewayResponse(message));
+    }
+
+    @VisibleForTesting
+    ProxyResponse recordBackendForQueryId(
             Request request,
             ProxyResponse response,
             Optional<String> username,
             RoutingDestination routingDestination)
     {
-        log.debug("For Request [%s] got Response [%s]", request.getUri(), response.body());
+        if (log.isDebugEnabled()) {
+            log.debug("For Request [%s] got Response [%s]", redactUriForLog(request.getUri()), response.bodyForLogging());
+        }
 
         QueryHistoryManager.QueryDetail queryDetail = getQueryDetailsFromRequest(request, username);
 
-        log.debug("Extracting proxy destination : [%s] for request : [%s]", queryDetail.getBackendUrl(), request.getUri());
+        log.debug("Extracting proxy destination : [%s] for request : [%s]", queryDetail.getBackendUrl(), redactUriForLog(request.getUri()));
 
         if (response.statusCode() == OK.getStatusCode()) {
             try {
@@ -448,30 +603,33 @@ public class ProxyRequestHandler
                 queryDetail.setQueryId(results.get("id"));
                 if (!pooledRouting) {
                     routingManager.setBackendForQueryId(queryDetail.getQueryId(), queryDetail.getBackendUrl());
-                    routingManager.setRoutingGroupForQueryId(queryDetail.getQueryId(), routingDestination.routingGroup());
-                    routingManager.setExternalUrlForQueryId(queryDetail.getQueryId(), routingDestination.externalUrl());
                 }
                 log.debug("QueryId [%s] mapped with proxy [%s]", queryDetail.getQueryId(), queryDetail.getBackendUrl());
             }
-            catch (IOException e) {
-                log.error("Failed to get QueryId from response [%s] , Status code [%s]", response.body(), response.statusCode());
+            catch (JacksonException e) {
+                log.error("Failed to get QueryId from response [%s] , Status code [%s]", response.bodyForLogging(), response.statusCode());
             }
         }
         else {
-            log.error("Non OK HTTP Status code with response [%s] , Status code [%s], user: [%s]", response.body(), response.statusCode(), username.orElse(null));
+            log.error("Non OK HTTP Status code with response [%s] , Status code [%s], user: [%s]", response.bodyForLogging(), response.statusCode(), username.orElse(null));
         }
         queryDetail.setRoutingGroup(routingDestination.routingGroup());
         queryDetail.setExternalUrl(routingDestination.externalUrl());
-        queryHistoryManager.submitQueryDetail(queryDetail);
+        try {
+            queryHistoryManager.submitQueryDetail(queryDetail);
+        }
+        catch (RuntimeException e) {
+            // Query history is best effort. The backend has already accepted the query, so failing
+            // here would hide a running query from the client and invite a duplicate resubmission.
+            log.warn(e, "Failed to record query history for query [%s]", queryDetail.getQueryId());
+        }
         return response;
     }
 
-    /**
-     * Pins the Trino OAuth2 token-exchange handshake to this backend. The minting coordinator
-     * advertises the {@code authId} (poll loop) and {@code authIdHash} (browser initiate) inside the
-     * {@code WWW-Authenticate} challenge of its {@code 401}; recording both here lets every later
-     * request of the handshake be routed back here. See {@link OAuth2RoutingUtils}.
-     */
+    /// Pins the Trino OAuth2 token-exchange handshake to this backend. The minting coordinator
+    /// advertises the `authId` inside the `WWW-Authenticate` challenge of its `401`
+    /// (`x_token_server`); recording the derived pin key here lets every later request of the
+    /// handshake (poll, initiate, and callback) be routed back here. See [OAuth2RoutingUtils].
     ProxyResponse recordOAuth2Challenge(URI remoteUri, ProxyResponse response)
     {
         // Inert unless the feature is enabled. performRequest only wires this transform in when
@@ -480,18 +638,116 @@ public class ProxyRequestHandler
         if (!oauth2RoutingEnabled || response.statusCode() != UNAUTHORIZED.getStatusCode()) {
             return response;
         }
-        Set<String> oauthIds = response.headers().get(HeaderName.of(WWW_AUTHENTICATE)).stream()
-                .flatMap(header -> OAuth2RoutingUtils.oauthIdsFromChallenge(header).stream())
-                .collect(toImmutableSet());
-        if (oauthIds.isEmpty()) {
+        Optional<String> pinKey = response.headers().get(HeaderName.of(WWW_AUTHENTICATE)).stream()
+                .flatMap(header -> OAuth2RoutingUtils.pinKeyFromChallenge(header).stream())
+                .findFirst();
+        if (pinKey.isEmpty()) {
             return response;
         }
         String backend = getRemoteTarget(remoteUri);
-        // Record both ids of the handshake atomically so the poll loop and browser legs are pinned
-        // together (all-or-nothing) to the coordinator that minted them.
-        oauth2RoutingStore.setBackends(oauthIds, backend);
-        log.debug("Pinned OAuth2 ids %s to backend [%s]", oauthIds, backend);
+        if (oauth2RoutingStore.setBackend(pinKey.get(), backend)) {
+            log.debug("Pinned an OAuth2 handshake to backend [%s]", backend);
+        }
         return response;
+    }
+
+    /// Rewrites spooled segment URIs in a query results response to include the query id and the
+    /// name of the backend that produced them as query parameters. Requests to
+    /// `/v1/spooled/download/<token>` and `/v1/spooled/ack/<token>` otherwise carry no
+    /// information identifying the cluster that produced the segment, so the gateway cannot route
+    /// them to the correct backend when multiple clusters use the spooling protocol with
+    /// coordinator proxying. The backend name allows stateless routing that survives query history
+    /// cleanup and gateway restarts; `queryId` is kept as a fallback. Both parameters are
+    /// ignored by Trino coordinators.
+    ProxyResponse rewriteSpooledSegmentUris(ProxyResponse response, String clusterHost)
+    {
+        if (response.statusCode() != OK.getStatusCode()) {
+            return response;
+        }
+        try {
+            if (!hasSpooledData(response.body())) {
+                return response;
+            }
+            JsonNode root = OBJECT_MAPPER.readTree(response.body());
+            String queryId = root.path("id").asString("");
+            JsonNode segments = root.path("data").path("segments");
+            if (queryId.isEmpty() || !segments.isArray()) {
+                return response;
+            }
+            StringBuilder parameters = new StringBuilder("queryId=").append(URLEncoder.encode(queryId, UTF_8));
+            findBackendName(clusterHost).ifPresent(backendName ->
+                    parameters.append('&').append(SPOOLED_BACKEND_PARAMETER).append('=').append(URLEncoder.encode(backendName, UTF_8)));
+            boolean rewritten = false;
+            for (JsonNode segment : segments) {
+                rewritten |= appendParametersToSpooledUri(segment, "uri", parameters.toString());
+                rewritten |= appendParametersToSpooledUri(segment, "ackUri", parameters.toString());
+            }
+            if (!rewritten) {
+                return response;
+            }
+            ListMultimap<HeaderName, String> headers = response.headers().entries().stream()
+                    .filter(entry -> !entry.getKey().toString().equalsIgnoreCase(CONTENT_LENGTH))
+                    .collect(toImmutableListMultimap(Map.Entry::getKey, Map.Entry::getValue));
+            return new ProxyResponse(response.statusCode(), headers, OBJECT_MAPPER.writeValueAsBytes(root));
+        }
+        catch (JacksonException | IllegalArgumentException e) {
+            log.warn(e, "Failed to rewrite spooled segment URIs, response is proxied unmodified");
+            return response;
+        }
+    }
+
+    /// Returns whether the response uses the spooling protocol, where `data` is an object
+    /// holding segments. The client sends `X-Trino-Query-Data-Encoding` only on the initial
+    /// POST, so the response is checked instead. Parsing stops at the first token of `data`,
+    /// so the rows of a classic protocol page, where `data` is an array, are never read.
+    @VisibleForTesting
+    static boolean hasSpooledData(byte[] body)
+    {
+        try (JsonParser parser = OBJECT_MAPPER.createParser(body)) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return false;
+            }
+            while (parser.nextToken() == JsonToken.PROPERTY_NAME) {
+                String field = parser.currentName();
+                JsonToken value = parser.nextToken();
+                if (field.equals("data")) {
+                    return value == JsonToken.START_OBJECT;
+                }
+                parser.skipChildren();
+            }
+            return false;
+        }
+    }
+
+    private Optional<String> findBackendName(String clusterHost)
+    {
+        try {
+            // The cluster host of a query poll comes from the query history, which stores only the
+            // scheme and authority, so it is matched like the routing manager matches proxyTo. All
+            // Trino clusters are searched, so segments of a deactivated Trino cluster can still be collected.
+            return routingManager.findBackendConfiguration(clusterHost)
+                    .map(ProxyBackendConfiguration::getName);
+        }
+        catch (RuntimeException e) {
+            // The Trino clusters can fail to load from the database. Routing then falls back to the query id.
+            log.warn("Failed to look up the backend name for spooled segment URIs, only the query id is added: %s", e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private static boolean appendParametersToSpooledUri(JsonNode segment, String field, String parameters)
+    {
+        JsonNode uriNode = segment.path(field);
+        if (!uriNode.isString()) {
+            return false;
+        }
+        String uri = uriNode.stringValue();
+        String path = URI.create(uri).getPath();
+        if (path == null || !path.startsWith(V1_SPOOLED_PATH + "/")) {
+            return false;
+        }
+        ((ObjectNode) segment).put(field, uri + (uri.contains("?") ? "&" : "?") + parameters);
+        return true;
     }
 
     public static QueryHistoryManager.QueryDetail getQueryDetailsFromRequest(Request request, Optional<String> username)

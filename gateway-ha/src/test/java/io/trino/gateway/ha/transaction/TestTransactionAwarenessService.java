@@ -363,6 +363,7 @@ class TestTransactionAwarenessService
     {
         HttpServletRequest request = admitted("GET", "/v1/query/" + QUERY, QUERY, null);
         expectStatus(502, () -> service.recordResponse(request, response(200, "{\"queryId\":\"20260909_120000_00002_abcde\"}")));
+        expectStatus(502, () -> service.recordResponse(request, response(200, "{\"queryId\":{}}")));
         verifyNoInteractions(store);
     }
 
@@ -754,7 +755,7 @@ class TestTransactionAwarenessService
         String body = RESULTS.substring(0, RESULTS.length() - 1) + ",\"nextUri\":\"https://gateway.example.test" + next + "?maxWait=1s\",\"partialCancelUri\":\"http://blue.example.test" + cancel + "\"}";
         ProxyResponse response = response(200, body);
         assertThat(service.recordResponse(request, response)).isSameAs(response);
-        assertThat(response.body()).isEqualTo(body);
+        assertThat(new String(response.body(), java.nio.charset.StandardCharsets.UTF_8)).isEqualTo(body);
         verify(store).recordResponse(admission(request).id(), new ResponseObservation(
                 QUERY,
                 null,

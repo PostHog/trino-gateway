@@ -15,6 +15,9 @@ package io.trino.gateway.ha.security;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.exceptions.IncorrectClaimException;
+import com.auth0.jwt.exceptions.JWTVerificationException;
+import com.auth0.jwt.exceptions.TokenExpiredException;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.auth0.jwt.interfaces.Verification;
 import io.airlift.log.Logger;
@@ -27,9 +30,10 @@ public final class LbTokenUtil
 {
     private static final Logger log = Logger.get(LbTokenUtil.class);
 
-    /**
-     * Cookie key to pass the token.
-     */
+    // Tolerate small clock differences between Trino Gateway instances when checking expiration
+    private static final long CLOCK_SKEW_LEEWAY_SECONDS = 60;
+
+    /// Cookie key to pass the token.
 
     private LbTokenUtil() {}
 
@@ -48,7 +52,8 @@ public final class LbTokenUtil
             }
 
             Algorithm algorithm = LbKeyProvider.verificationAlgorithm(publicKey);
-            Verification verification = JWT.require(algorithm);
+            Verification verification = JWT.require(algorithm)
+                    .acceptLeeway(CLOCK_SKEW_LEEWAY_SECONDS);
             if (issuer != null && !issuer.isBlank()) {
                 verification.withIssuer(issuer);
             }
@@ -60,6 +65,24 @@ public final class LbTokenUtil
 
             DecodedJWT verified = verification.build().verify(idToken);
             return !requireExpiration || verified.getExpiresAtAsInstant() != null;
+        }
+        catch (TokenExpiredException exc) {
+            log.debug("Token expired: %s", exc.getMessage());
+            return false;
+        }
+        catch (IncorrectClaimException exc) {
+            // Thrown only after the signature is verified, so a wrong issuer or audience points to a configuration problem
+            log.warn("Rejected token with %s %s, the configured issuer is %s and the accepted audiences are %s",
+                    exc.getClaimName(),
+                    exc.getClaimValue(),
+                    issuer,
+                    audiences.orElse(List.of()));
+            return false;
+        }
+        catch (JWTVerificationException exc) {
+            // A token with an invalid signature, issuer, or audience is an authentication failure
+            log.debug("Token is not valid: %s", exc.getMessage());
+            return false;
         }
         catch (Exception exc) {
             log.error(exc, "Could not validate token.");

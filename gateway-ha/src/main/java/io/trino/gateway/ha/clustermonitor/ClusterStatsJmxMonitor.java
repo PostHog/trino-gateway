@@ -13,7 +13,6 @@
  */
 package io.trino.gateway.ha.clustermonitor;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import io.airlift.http.client.BasicAuthRequestFilter;
 import io.airlift.http.client.HeaderName;
@@ -25,6 +24,7 @@ import io.airlift.http.client.UnexpectedResponseException;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.config.BackendStateConfiguration;
 import io.trino.gateway.ha.config.ProxyBackendConfiguration;
+import tools.jackson.databind.JsonNode;
 
 import java.net.URI;
 import java.util.Map;
@@ -37,6 +37,7 @@ import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.JsonResponseHandler.createJsonResponseHandler;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.trino.gateway.ha.clustermonitor.MonitorUtils.logHealthCheckError;
 import static java.util.Objects.requireNonNull;
 
 public class ClusterStatsJmxMonitor
@@ -58,10 +59,8 @@ public class ClusterStatsJmxMonitor
         this(client, backendStateConfiguration, false);
     }
 
-    /**
-     * @param readQueryMemory also read reserved and total query memory of the general memory pool,
-     *         for load-aware pooled routing. A failed read leaves the memory statistics unknown.
-     */
+    /// @param readQueryMemory also read reserved and total query memory of the general memory pool,
+    ///         for load-aware pooled routing. A failed read leaves the memory statistics unknown.
     public ClusterStatsJmxMonitor(HttpClient client, BackendStateConfiguration backendStateConfiguration, boolean readQueryMemory)
     {
         this.client = requireNonNull(client, "client is null");
@@ -184,6 +183,7 @@ public class ClusterStatsJmxMonitor
                         .appendPath(JMX_PATH)
                         .appendPath(mbeanName)
                         .build())
+                .setFollowRedirects(false)
                 .addHeader(HeaderName.of("X-Trino-User"), username);
         if (xForwardedProtoHeader) {
             requestBuilder.addHeader(X_FORWARDED_PROTO, "https");
@@ -209,7 +209,7 @@ public class ClusterStatsJmxMonitor
                 log.debug("Failed to fetch JMX data for %s, response code: %d", mbeanName, e.getStatusCode());
                 return Optional.empty();
             }
-            log.error(e, "Failed to fetch JMX data for %s, response code: %d", mbeanName, e.getStatusCode());
+            logHealthCheckError(log, backend, e, "Failed to fetch JMX data for %s, response code: %d".formatted(mbeanName, e.getStatusCode()));
             return Optional.empty();
         }
         catch (Exception e) {
@@ -217,7 +217,7 @@ public class ClusterStatsJmxMonitor
                 log.debug(e, "Exception while querying JMX at %s for %s", jmxUrl, mbeanName);
                 return Optional.empty();
             }
-            log.error(e, "Exception while querying JMX at %s", jmxUrl);
+            logHealthCheckError(log, backend, e, "Exception while querying JMX at %s".formatted(jmxUrl));
             return Optional.empty();
         }
     }

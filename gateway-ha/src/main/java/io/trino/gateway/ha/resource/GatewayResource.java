@@ -18,6 +18,7 @@ import io.airlift.log.Logger;
 import io.trino.gateway.ha.router.BackendLifecycleManager;
 import io.trino.gateway.ha.router.GatewayBackendManager;
 import jakarta.annotation.security.RolesAllowed;
+import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
@@ -72,6 +73,7 @@ public class GatewayResource
 
     @POST
     @Path("/backend/deactivate/{name}")
+    @Consumes(MediaType.APPLICATION_JSON)
     public Response deactivateBackend(@PathParam("name") String name)
     {
         try {
@@ -86,6 +88,7 @@ public class GatewayResource
 
     @POST
     @Path("/backend/activate/{name}")
+    @Consumes(MediaType.APPLICATION_JSON)
     public Response activateBackend(@PathParam("name") String name)
     {
         try {

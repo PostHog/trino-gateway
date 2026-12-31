@@ -41,13 +41,11 @@ import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlConta
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-/**
- * The Gateway behind a TLS-terminating load balancer, on an ordinary (non-pooled) route: with
- * {@code routing.forwardedProto} and {@code routing.forwardedPort} configured, the proxy asserts the
- * external protocol and port to the backend and drops every client-supplied forwarded header, both the
- * legacy {@code X-Forwarded-*} family and RFC 7239 {@code Forwarded}. A coordinator running with
- * {@code http-server.process-forwarded=true} would otherwise be free to prefer the client's claim.
- */
+/// The Gateway behind a TLS-terminating load balancer, on an ordinary (non-pooled) route: with
+/// {@code routing.forwardedProto} and {@code routing.forwardedPort} configured, the proxy asserts the
+/// external protocol and port to the backend and drops every client-supplied forwarded header, both the
+/// legacy {@code X-Forwarded-*} family and RFC 7239 {@code Forwarded}. A coordinator running with
+/// {@code http-server.process-forwarded=true} would otherwise be free to prefer the client's claim.
 @TestInstance(PER_CLASS)
 final class TestForwardedHeadersAsserted
 {

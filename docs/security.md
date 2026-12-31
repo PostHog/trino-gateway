@@ -31,6 +31,83 @@ forwarded headers before server-side request rewriting; strip client
 metadata. Restrict direct coordinator access. See
 [pooled routing](pooled-routing.md) for ownership and continuation boundaries.
 
+## Trusted Trino clusters
+
+Trino Gateway trusts the Trino clusters it routes to. Anyone who operates a
+registered Trino cluster, or controls a proxy or load balancer in front of it,
+is trusted like an operator of Trino Gateway itself:
+
+- Trino Gateway forwards client requests to the Trino cluster, including the
+  SQL text and credentials such as the `Authorization` header.
+- Trino Gateway passes the responses of the Trino cluster through to the
+  client, including the status, the headers, and the content.
+- Trino Gateway uses the query IDs that a Trino cluster returns to route later
+  requests for the query.
+- Trino Gateway sends the credentials configured in `backendState` to every
+  registered Trino cluster when it checks the cluster health.
+
+Register only Trino clusters that you operate or trust. The `ADMIN` and `API`
+roles give the same control over Trino clusters, through the web UI and the
+[Gateway API](gateway-api.md), so grant both only to users you trust with this
+access, as described in [Authorization](#authorization).
+
+## Trusted external routing service
+
+Trino Gateway trusts the [external routing service](routing-rules.md#use-an-external-service-for-routing-rules)
+configured in `rulesExternalConfiguration`. Anyone who operates the external
+routing service is trusted like an operator of Trino Gateway itself:
+
+- Trino Gateway sends all request headers to the external routing service,
+  except the headers listed in `excludeHeaders`. This includes credentials such
+  as the `Authorization` header.
+- With `analyzeRequest` enabled, Trino Gateway also sends the full query text.
+  This includes any credentials in the query, such as the catalog properties of
+  a `CREATE CATALOG` statement.
+- The external routing service can override any header that Trino Gateway
+  sends to the Trino clusters, including credentials such as the
+  `Authorization` header and the user in the `X-Trino-User` header, unless the
+  header is listed in `excludeHeaders`.
+
+Use only an external routing service that you operate or trust. Add the
+headers that the external routing service does not need, such as
+`Authorization`, to `excludeHeaders`.
+
+## Separate hostname for the web UI
+
+Trino Gateway serves its own web UI and proxies the web UI of the Trino
+clusters under `/ui`, on the same host and port. The browser treats both as one
+origin, so a script that runs in the Trino web UI, for example through a
+cross-site scripting bug, can read the login session of the Trino Gateway web
+UI from browser storage.
+
+To keep them apart, point two hostnames at the same Trino Gateway, for example
+in DNS or in the load balancer:
+
+- `gateway-admin.example.net` for the Trino Gateway web UI and the
+  [Gateway API](gateway-api.md).
+- `trino.example.com` for clients and the Trino web UI.
+
+Set the `externalUrl` of each Trino cluster in the [Gateway API](gateway-api.md)
+to the hostname for clients, or to the URL of the Trino cluster itself, because
+the query links in the Trino Gateway web UI open `externalUrl` under `/ui`.
+
+The browser keeps the login session of the Trino Gateway web UI separately for
+each hostname, so the Trino web UI on the other hostname cannot read it.
+Hostnames under the same parent domain, such as `gateway-admin.example.com` and
+`trino.example.com`, can still set cookies for each other, so for full
+separation use different registrable domains, such as `example.net` and
+`example.com` in the preceding list. With
+[OAuth authentication](#oauthopenidconnect), use the hostname of the Trino
+Gateway web UI in `redirectUrl` and `redirectWebUrl`.
+
+Trino Gateway still serves all paths on both hostnames. In the load balancer,
+allow only the path prefixes that Trino Gateway routes to Trino clusters on the
+hostname for clients: the `statementPaths` (`/v1/statement` by default),
+`/v1/query`, `/v1/spooled`, `/v1/info`, `/v1/node`, `/ui`, `/oauth2`, and the
+paths matching `extraWhitelistPaths`. Block the same paths on the hostname for
+the Trino Gateway web UI. Otherwise a link can still open both web UIs on one
+hostname.
+
 ## Client certificate JWT bridge
 
 For environments where clients authenticate to Trino with mTLS certificates,
@@ -276,7 +353,25 @@ authentication:
       - s3
 ```
 
+Set `issuer` to the issuer of the identity provider. Trino Gateway rejects ID
+tokens with a different issuer. The value must match the `iss` claim of the
+tokens exactly, including any trailing slash.
+
+Trino Gateway accepts only ID tokens with `clientId` in the `aud` claim, which
+OpenID Connect requires in every ID token. It rejects ID tokens that the
+identity provider issues for other applications. Set `audiences` to a list of
+accepted audiences to use instead of `clientId`.
+
+When Trino Gateway rejects an ID token with a valid signature because of its
+issuer or audience, it logs a warning with the value from the token and the
+configured values.
+
 Set the `privilegesField` to retrieve privileges from an OAuth claim.
+
+After an OAuth login, Trino Gateway hands the token to the web UI in the
+`token` cookie. Logging out deletes the cookie in the browser, but does not
+revoke the token. A copy of the token stays valid until it expires, as set by
+the `exp` claim from the identity provider.
 
 ### Note
 
@@ -323,6 +418,51 @@ authentication:
       publicKey: <public_key_path>
 ```
 
+A login session expires `sessionTimeout` after login, regardless of activity.
+It defaults to `30m`, must be at least `1m`, and the user has to log in again.
+Logging out removes the session token from the browser, but does not revoke it.
+A copy of the token stays valid until the session expires. The older
+`tokenExpiration` key is deprecated, but still sets the same duration.
+
+```yaml
+authentication:
+  defaultType: ["form"]
+  form:
+    sessionTimeout: 1h
+    selfSignKeyPair:
+      privateKey: <private_key_path>
+      publicKey: <public_key_path>
+```
+
+With a `form` block, Trino Gateway also accepts the same credentials in an
+`Authorization: Basic` header on the web UI and the Trino Gateway API, for
+example for automation. This applies to preset users and to
+[LDAP](#formldap), and regardless of the methods listed in `defaultType`. Set
+`basicAuthEnabled` to `false` to accept these credentials only through the
+login form:
+
+```yaml
+authentication:
+  defaultType: ["form"]
+  form:
+    basicAuthEnabled: false
+    selfSignKeyPair:
+      privateKey: <private_key_path>
+      publicKey: <public_key_path>
+```
+
+A failed login with a user name and password, from the login form or with
+HTTP Basic authentication, returns HTTP status 403. Trino Gateway logs it at
+the `DEBUG` level with the user name, and the failed requests are recorded in
+the HTTP request log. Like Trino, Trino Gateway does not limit the number of
+login attempts. Use the lockout policies of your LDAP server, and rate limiting
+in a load balancer or reverse proxy in front of Trino Gateway, to protect
+against password guessing.
+
+Trino Gateway accepts these logins over HTTP as well, which sends the password
+in clear text. Use [HTTPS](#tls-configuration) whenever form or LDAP
+authentication is configured.
+
 ### Form/LDAP
 
 LDAP requires both random key pair and config path for LDAP
@@ -337,17 +477,92 @@ authentication:
       publicKey: <public_key_path>
 ```
 
+### JWT authentication
+
+JWT (JSON Web Token) authentication enables access to Trino Gateway
+without interactive login. This is useful for integration with external identity providers.
+
+JWT authentication supports three key sources:
+
+- **Public key file**: A PEM-encoded RSA or EC public key file
+- **HMAC secret file**: A file containing the HMAC secret
+- **JWKS URL**: A URL to a JSON Web Key Set (for dynamic key retrieval)
+
+Public key files and JWKS endpoints support RS256, ES256, ES384, and ES512.
+The gateway selects the verification algorithm from the public key type
+and EC curve.
+
+```yaml
+authentication:
+  defaultType: "jwt" # Using JWT authentication
+  jwt:
+    # Configure exactly one key source: publicKeyFile, hmacSecretFile, or jwksUrl.
+    publicKeyFile: "/etc/trino-gateway/jwt-public-key.pem"
+
+    # Required issuer - tokens must have this issuer claim
+    requiredIssuer: "https://idp.example.com"
+
+    # Required audience - tokens must have this audience claim
+    requiredAudience: "trino-gateway"
+
+    # JWT claim field containing the principal/username (default: "sub")
+    principalField: "sub"
+
+    # User mapping (optional) - transform the principal to a different username
+    # Use either userMappingPattern OR userMappingFile, not both
+    userMappingPattern: "(.*)@example\\.com"  # Extracts username before @
+    # userMappingFile: "/etc/trino-gateway/user-mapping.json"
+```
+
+**Example with JWKS URL:**
+
+```yaml
+authentication:
+  jwt:
+    jwksUrl: "https://login.microsoftonline.com/tenant-id/discovery/v2.0/keys"
+    requiredIssuer: "https://login.microsoftonline.com/tenant-id/v2.0"
+    requiredAudience: "api://trino-gateway"
+    principalField: "preferred_username"
+    userMappingPattern: "(.*)@company\\.com"
+```
+
+When using JWT authentication, clients include the token in the Authorization header:
+
+```
+Authorization: Bearer <jwt-token>
+```
 
 ## Authorization
 
-Trino Gateway supports the following roles in regex string format:
+Trino Gateway supports the following roles, each configured as a regex under
+the matching lowercase key in `authorization`. Trino Gateway matches each role
+independently:
 
-- admin : Allows access to the Editor tab, which can be used to configure the
-  clusters
+- `ADMIN`: manage Trino clusters and routing rules in the web UI, view the
+  query history of all users, and read the
+  [metrics and JMX endpoints](operation.md#monitoring). The web UI also
+  requires the `USER` role, so grant `ADMIN` together with `USER`. `ADMIN`
+  alone still allows changing Trino clusters and routing rules through the web
+  UI endpoints, so it needs the same trust in any combination. Authoring
+  routing rules is equivalent to running code in the Trino Gateway process, as
+  described in [Routing rules](routing-rules.md).
+- `API`: add, update, delete, activate, and deactivate Trino clusters with the
+  [Gateway API](gateway-api.md), for example from deployment automation, and
+  read the [metrics and JMX endpoints](operation.md#monitoring), for example
+  from Prometheus. This is the same control over Trino clusters that the
+  `ADMIN` role has in the web UI, and needs the same trust.
+- `USER`: log in to the web UI, and view the dashboard, the Trino clusters, and
+  their own query history. Every user of the web UI needs this role.
 
-- user : Allows access to the rest of the website
+Like Trino, Trino Gateway requires the `ADMIN` or `API` role for every resource
+that does not belong to Trino Gateway and has no `@RolesAllowed` annotation.
+This covers the metrics and JMX endpoints, and the resources of custom modules
+listed under `modules` in the configuration. A custom resource can set its own
+roles with `@RolesAllowed`, for example `@RolesAllowed("USER")`. It cannot be
+made accessible without authentication.
 
-- api : Allows access to rest apis to configure the clusters
+A request from an authenticated user who lacks the role it requires fails with
+HTTP status `403`, and the `code` in the response body is `403` as well.
 
 Users with attributes next to the role will be giving those privileges the
 users. You can use the preset users defined in the yaml file.
@@ -355,14 +570,36 @@ LDAP Authorization is also supported by adding user attribute configs in file.
 An OAuth claim can be used by setting the `privilegesField` in the OAuth
 configuration.
 
+Trino Gateway matches each regex against the whole privilege string of a user:
+
+- For a preset user, the `privileges` value, such as `ADMIN_USER`.
+- For OAuth, the groups from the `privilegesField` claim, joined with `_`, or
+  the claim value itself when the claim is a single string.
+- For LDAP, one line per value of the group member attribute, in the form
+  `<attribute>: <value>`, such as
+  `memberOf: CN=gateway-admins,OU=groups,DC=example,DC=com`.
+
+Write each regex so that it matches only complete names. For example,
+`(.*_)?ADMIN(_.*)?` matches `ADMIN` and `ADMIN_USER`, but not
+`ADMINISTRATORS` or `NOTADMIN`, which a regex such as `(.*)ADMIN(.*)` matches
+as well. Because Trino Gateway joins OAuth groups with `_`, avoid `_` in the
+names of the groups that grant a role. For LDAP, include the delimiters of the
+group name, such as `(?s).*CN=gateway-admins,.*`, which does not match
+`CN=gateway-admins-readonly`. The `(?s)` flag lets `.*` span the lines of
+users that belong to several groups.
+
+The match is case-sensitive. When the names can come in another case, add the
+`(?i)` flag, such as `(?i)(.*_)?ADMIN(_.*)?` for OAuth groups like `admin`, or
+`(?si)` for an LDAP server that returns `cn=gateway-admins`.
+
 - Check out [LDAPTestConfig.yml](https://github.com/trinodb/trino-gateway/blob/main/gateway-ha/src/test/resources/auth/ldapTestConfig.yml) file for config details
 
 ```yaml
-# Roles should be in regex format
+# Each role is a regex that must match the whole privilege string
 authorization:
-  admin: (.*)ADMIN(.*)
-  user: (.*)USER(.*)
-  api: (.*)API(.*)
+  admin: (?s).*CN=gateway-admins,.*
+  user: (?s).*CN=gateway-users,.*
+  api: (?s).*CN=gateway-api,.*
   ldapConfigPath: '<ldap_config_path>'
 ```
 
@@ -436,9 +673,9 @@ still get at least `USER` access after logging in.
 
 ```yaml
 authorization:
-  admin: (.*)ADMIN(.*)
-  user: (.*)USER(.*)
-  api: (.*)API(.*)
+  admin: (.*_)?ADMIN(_.*)?
+  user: (.*_)?USER(_.*)?
+  api: (.*_)?API(_.*)?
   enableDefaultPrivilege: true
   defaultPrivilege: "USER"
 ```
@@ -462,9 +699,9 @@ unmatched users get no privileges:
 
 ```yaml
 authorization:
-  admin: (.*)ADMIN(.*)
-  user: (.*)USER(.*)
-  api: (.*)API(.*)
+  admin: (.*_)?ADMIN(_.*)?
+  user: (.*_)?USER(_.*)?
+  api: (.*_)?API(_.*)?
   enableDefaultPrivilege: false   # the default; unmatched users are denied
 ```
 
@@ -473,6 +710,163 @@ empty, or `NONE` (case-insensitive) resolves unrecognized users to no privileges
 so they are denied access regardless of the `admin`, `user`, and `api` regexes.
 This makes the deny-by-default intent explicit while the feature is otherwise
 enabled.
+
+## User mapping
+
+User mapping for [JWT authentication](#jwt-authentication) transforms the
+principal from the token before it is used for authorization decisions. OAuth2
+and form authentication do not support user mapping. The client certificate JWT
+bridge has separate user mapping properties, described in
+[certificate identity and user mapping](#certificate-identity-and-user-mapping).
+
+User mapping is useful for:
+
+- Extracting usernames from email addresses (e.g., `john.doe@company.com` → `john.doe`)
+- Normalizing usernames to a specific case
+- Denying access to specific users or patterns
+- Mapping external identity provider names to internal usernames
+
+### How user mapping works
+
+1. **Input**: The value of the JWT claim specified by `principalField`
+   (default: `sub`)
+
+2. **Transformation**: The principal is matched against user mapping rules
+   - Rules are evaluated in order until a match is found
+   - Each rule contains a regex pattern and optional transformation
+   - If no rule matches, authentication fails
+
+3. **Output**: The mapped username used for authorization
+   - The mapped user is checked against the authorization manager
+   - Privileges (admin, user, api) are determined based on the mapped identity
+
+### Configuration options
+
+User mapping can be configured in two ways:
+
+**Simple pattern (inline regex):**
+
+```yaml
+authentication:
+  jwt:
+    publicKeyFile: "/etc/trino-gateway/jwt-public-key.pem"
+    principalField: "email"
+    userMappingPattern: "(.*)@company\\.com"
+```
+
+This pattern extracts the first capture group as the username. For example,
+`alice@company.com` becomes `alice`.
+
+**Rules file (advanced):**
+
+```yaml
+authentication:
+  jwt:
+    publicKeyFile: "/etc/trino-gateway/jwt-public-key.pem"
+    principalField: "sub"
+    userMappingFile: "/etc/trino-gateway/user-mapping.json"
+```
+
+### User mapping rules file format
+
+The rules file is a JSON file with an array of rules:
+
+```json
+{
+  "rules": [
+    {
+      "pattern": "(.*)@banned-domain\\.com",
+      "allow": false
+    },
+    {
+      "pattern": "admin@company\\.com",
+      "user": "super-admin"
+    },
+    {
+      "pattern": "(.*)@company\\.com",
+      "user": "$1",
+      "case": "LOWER"
+    },
+    {
+      "pattern": "(.*)",
+      "user": "$1"
+    }
+  ]
+}
+```
+
+**Rule properties:**
+
+| Property  | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| `pattern` | Yes      | -       | Regex pattern to match against the principal |
+| `user`    | No       | `$1`    | Replacement string (supports regex capture groups) |
+| `allow`   | No       | `true`  | Set to `false` to deny matching principals |
+| `case`    | No       | `KEEP`  | Case transformation: `KEEP`, `LOWER`, or `UPPER` |
+
+**How rules are evaluated:**
+
+1. Rules are evaluated in order from first to last
+2. The first matching rule determines the result
+3. If `allow` is `false`, authentication fails with "Principal is not allowed"
+4. If `allow` is `true` (default), the `user` replacement is applied
+5. Capture groups from the pattern can be referenced in `user` (e.g., `$1`, `$2`)
+6. If no rule matches, authentication fails
+
+### User mapping examples
+
+**Example 1: Strip email domain**
+
+Pattern: `(.*)@.*`
+
+| Input | Output |
+|-------|--------|
+| `alice@company.com` | `alice` |
+| `bob@external.org` | `bob` |
+
+**Example 2: Allow only specific domain and lowercase**
+
+Rules file:
+```json
+{
+  "rules": [
+    {
+      "pattern": "(.*)@company\\.com",
+      "user": "$1",
+      "case": "LOWER"
+    }
+  ]
+}
+```
+
+| Input | Output |
+|-------|--------|
+| `Alice@company.com` | `alice` |
+| `Bob@COMPANY.COM` | No match (domain is case-sensitive) |
+| `carol@external.com` | No match (authentication fails) |
+
+**Example 3: Deny specific users**
+
+Rules file:
+```json
+{
+  "rules": [
+    {
+      "pattern": "service-account-blocked",
+      "allow": false
+    },
+    {
+      "pattern": "(.*)",
+      "user": "$1"
+    }
+  ]
+}
+```
+
+| Input | Output |
+|-------|--------|
+| `service-account-blocked` | Denied |
+| `alice` | `alice` |
 
 ## Web page permissions
 

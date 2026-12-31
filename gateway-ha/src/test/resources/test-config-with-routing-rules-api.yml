@@ -32,6 +32,7 @@ requestAnalyzerConfig:
 uiConfiguration:
   disablePages:
     - 'routing-rules'
+  queryLinkType: QUERY_HTML
 
 routingRules:
   rulesEngineEnabled: true

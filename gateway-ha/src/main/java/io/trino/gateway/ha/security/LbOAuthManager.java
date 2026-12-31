@@ -41,7 +41,7 @@ import jakarta.ws.rs.core.Response;
 
 import java.io.IOException;
 import java.net.URI;
-import java.security.interfaces.RSAPublicKey;
+import java.security.PublicKey;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -59,9 +59,7 @@ import static java.util.Locale.ENGLISH;
 public class LbOAuthManager
 {
     private static final Logger log = Logger.get(LbOAuthManager.class);
-    /**
-     * Cookie key to pass the token.
-     */
+    /// Cookie key to pass the token.
     private final OAuthConfiguration oauthConfig;
     private final Map<String, String> pagePermissions;
 
@@ -83,15 +81,13 @@ public class LbOAuthManager
         return Optional.ofNullable(oauthConfig.getPrivilegesField());
     }
 
-    /**
-     * Exchanges authorization code for access token.
-     * Sets it in a cookie and redirects back to a location.
-     *
-     * @param code the authorization code obtained from the authorization server
-     * @param nonce the nonce used in authentication request before hash
-     * @param redirectLocation the application path to redirect back to
-     * @return redirect response with a Set-Cookie header
-     */
+    /// Exchanges authorization code for access token.
+    /// Sets it in a cookie and redirects back to a location.
+    ///
+    /// @param code the authorization code obtained from the authorization server
+    /// @param nonce the nonce used in authentication request before hash
+    /// @param redirectLocation the application path to redirect back to
+    /// @return redirect response with a Set-Cookie header
     public Response exchangeCodeForToken(String code, String nonce, String redirectLocation)
     {
         TokenRequest tokenRequest = new TokenRequest(
@@ -118,10 +114,13 @@ public class LbOAuthManager
         OIDCTokenResponse successResponse = (OIDCTokenResponse) tokenResponse.toSuccessResponse();
         String idToken = successResponse.getOIDCTokens().getIDToken().serialize();
 
-        Optional<Claim> result = getClaimsFromIdToken(idToken)
-                .map(map -> map.get(NONCE_CLAIM_NAME))
-                .filter(nonceInClaim -> nonceInClaim.asString().equals(hashNonce(nonce)));
-        if (result.isEmpty()) {
+        Optional<Map<String, Claim>> claims = getClaimsFromIdToken(idToken);
+        if (claims.isEmpty()) {
+            log.error("Invalid ID token");
+            return buildUnauthorizedResponse();
+        }
+        Claim nonceInClaim = claims.get().get(NONCE_CLAIM_NAME);
+        if (nonceInClaim == null || !hashNonce(nonce).equals(nonceInClaim.asString())) {
             log.error("Invalid nonce");
             return buildUnauthorizedResponse();
         }
@@ -132,11 +131,9 @@ public class LbOAuthManager
                 .build();
     }
 
-    /**
-     * Redirects to the authorization provider for the authorization code.
-     *
-     * @return redirect response to the authorization provider
-     */
+    /// Redirects to the authorization provider for the authorization code.
+    ///
+    /// @return redirect response to the authorization provider
     public Response getAuthorizationCodeResponse()
     {
         State state = new State();
@@ -155,14 +152,12 @@ public class LbOAuthManager
                 .build();
     }
 
-    /**
-     * Verifies if the id token is valid. If valid, it returns a map with the claims,
-     * else an empty optional. idToken docs: https://www.oauth
-     * .com/oauth2-servers/openid-connect/id-tokens/
-     *
-     * @param idToken the access token provided back by the authorization server.
-     * @return a map with the token claims
-     */
+    /// Verifies if the id token is valid. If valid, it returns a map with the claims,
+    /// else an empty optional. idToken docs: https://www.oauth
+    /// .com/oauth2-servers/openid-connect/id-tokens/
+    ///
+    /// @param idToken the access token provided back by the authorization server.
+    /// @return a map with the token claims
     public Optional<Map<String, Claim>> getClaimsFromIdToken(String idToken)
     {
         try {
@@ -171,14 +166,29 @@ public class LbOAuthManager
             URI jwkEndpoint = oauthConfig.getJwkEndpoint();
             JwkProvider provider = new UrlJwkProvider(jwkEndpoint.toURL());
             Jwk jwk = provider.get(jwt.getKeyId());
-            RSAPublicKey publicKey = (RSAPublicKey) jwk.getPublicKey();
+            PublicKey publicKey = jwk.getPublicKey();
 
-            if (LbTokenUtil.validateToken(idToken, publicKey, jwt.getIssuer(), Optional.ofNullable(oauthConfig.getAudiences()))) {
+            if (LbTokenUtil.validateToken(idToken, publicKey, oauthConfig.getIssuer(), getAudiences())) {
                 return Optional.of(jwt.getClaims());
             }
         }
         catch (Exception exc) {
             log.error(exc, "Could not validate token or get claims from it.");
+        }
+        return Optional.empty();
+    }
+
+    /// Returns the configured audiences, or the client ID when no audiences are configured,
+    /// since OpenID Connect requires the client ID in the audience of every ID token.
+    private Optional<List<String>> getAudiences()
+    {
+        List<String> audiences = oauthConfig.getAudiences();
+        if (audiences != null && !audiences.isEmpty()) {
+            return Optional.of(audiences);
+        }
+        String clientId = oauthConfig.getClientId();
+        if (clientId != null && !clientId.isBlank()) {
+            return Optional.of(List.of(clientId));
         }
         return Optional.empty();
     }

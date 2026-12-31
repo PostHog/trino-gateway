@@ -7,7 +7,7 @@ import { hasPagePermission, routers, routersMapper } from '../router';
 import { Theme, useAccessStore, useConfigStore } from '../store';
 import { getUIConfiguration, logoutApi } from '../api/webapp/login';
 import Locale from "../locales";
-import { TimezoneDropdown } from "./TimezoneContext";
+import { TimezoneDropdown } from "./timezone";
 
 export const RootLayout = (props: {
   children: React.ReactNode
@@ -24,11 +24,7 @@ export const RootLayout = (props: {
 
   useEffect(() => {
       getUIConfiguration().then((res) => {
-          if (Object.keys(res).length == 0) {
-              setDisabledPages(res)
-          } else {
-              setDisabledPages(res.disablePages)
-          }
+          setDisabledPages(res?.disablePages ?? [])
       })
   }, []);
 

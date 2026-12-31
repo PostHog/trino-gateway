@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.security;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.trino.gateway.ha.HaGatewayLauncher;
 import io.trino.gateway.ha.HaGatewayTestUtils;
 import okhttp3.MediaType;
@@ -26,7 +24,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
 import java.io.IOException;
@@ -36,21 +38,21 @@ import java.util.Base64;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Verifies the edge case where the only method listed in {@code authentication.defaultType}
- * has no configuration block, while a different method is configured but unlisted (here the
- * scalar {@code defaultType: "oauth"} with only a {@code form} block). The login page must
- * fall back to the configured method rather than throw — the whole gateway would otherwise
- * fail to boot because {@code LoginResource} resolves {@code /loginType} in its constructor.
- * The fact that {@link BeforeAll} boots successfully is itself part of the assertion:
- * {@code /loginType} advertises {@code form}, and form/basic auth still authenticates.
- */
+/// Verifies the edge case where the only method listed in `authentication.defaultType`
+/// has no configuration block, while a different method is configured but unlisted (here the
+/// scalar `defaultType: "oauth"` with only a `form` block). The login page must
+/// fall back to the configured method rather than throw — the whole gateway would otherwise
+/// fail to boot because `LoginResource` resolves `/loginType` in its constructor.
+/// The fact that [BeforeAll] boots successfully is itself part of the assertion:
+/// `/loginType` advertises `form`, and form/basic auth still authenticates.
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestLoginTypeFallsBackToConfigured
 {
     private static final OkHttpClient httpClient = new OkHttpClient();
     private static final ObjectMapper objectMapper = new ObjectMapper();
-    private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     private final int routerPort = 27001 + (int) (Math.random() * 1000);
 
@@ -58,8 +60,7 @@ final class TestLoginTypeFallsBackToConfigured
     void setup()
             throws Exception
     {
-        postgresql.start();
-        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "auth/oauth-scalar-form-only-test-config.yml");
+        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(POSTGRESQL, routerPort, "auth/oauth-scalar-form-only-test-config.yml");
         String[] args = {testConfigFile.getAbsolutePath()};
         // Before the fallback fix this call threw from LoginResource's constructor and the
         // gateway never started; a successful boot here is part of what this test guards.
@@ -77,7 +78,7 @@ final class TestLoginTypeFallsBackToConfigured
             JsonNode data = objectMapper.readTree(response.body().string()).get("data");
             assertThat(data.isArray()).isTrue();
             assertThat(data.size()).isEqualTo(1);
-            assertThat(data.get(0).asText()).isEqualTo("form");
+            assertThat(data.get(0).asString()).isEqualTo("form");
         }
     }
 
@@ -89,7 +90,7 @@ final class TestLoginTypeFallsBackToConfigured
             assertThat(response.code()).isEqualTo(200);
             JsonNode roles = objectMapper.readTree(response.body().string()).get("data").get("roles");
             assertThat(roles.isArray()).isTrue();
-            assertThat(roles).extracting(JsonNode::asText).contains("ADMIN", "USER");
+            assertThat(roles).extracting(JsonNode::asString).contains("ADMIN", "USER");
         }
     }
 

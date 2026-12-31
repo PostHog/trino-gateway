@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.transaction;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.airlift.http.client.HttpClient;
 import io.trino.gateway.ha.config.DataStoreConfiguration;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
@@ -27,6 +25,8 @@ import jakarta.ws.rs.WebApplicationException;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.Collections;
 import java.util.List;
@@ -46,10 +46,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
-/**
- * Request handling for the pooled lifecycle protocol: feature gating, reuse of the existing
- * administration token, canonical replay hashing and endpoint binding.
- */
+/// Request handling for the pooled lifecycle protocol: feature gating, reuse of the existing
+/// administration token, canonical replay hashing and endpoint binding.
 class TestPoolLifecycleService
 {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -363,6 +361,14 @@ class TestPoolLifecycleService
     }
 
     @Test
+    void theCanonicalPayloadHashMatchesOlderBuildsForSupplementaryCharacters()
+    {
+        // SHA-256 of {"reason":"(backslash)uD83D(backslash)uDE00","stepId":"suspect"}, as recorded by builds that used Jackson 2
+        assertThat(PoolLifecycleService.canonicalHash(body("{\"stepId\":\"suspect\",\"reason\":\"" + Character.toString(0x1F600) + "\"}")))
+                .isEqualTo("91885625411f17d64b6541779c814c0c81ef2a7deab150baf181dc645a92ed73");
+    }
+
+    @Test
     void amissingOrMalformedBodyIsRejectedBeforeAnyDatabaseWork()
     {
         PoolLifecycleService service = service(true);
@@ -390,7 +396,7 @@ class TestPoolLifecycleService
         try {
             return JSON.readTree(json);
         }
-        catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+        catch (tools.jackson.core.JacksonException e) {
             throw new IllegalArgumentException(e);
         }
     }

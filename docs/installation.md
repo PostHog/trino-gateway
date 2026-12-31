@@ -52,6 +52,10 @@ Trino Gateway requires a Java 25 runtime. Lower versions of Java can not be
 used. Higher versions are verified in our CI pipelines, but you may run into
 unexpected issues.
 
+We recommend using the [Amazon Corretto](https://aws.amazon.com/corretto/)
+OpenJDK distribution, as Trino Gateway is tested against that distribution.
+Amazon Corretto is also the JDK used by the Trino Gateway Docker image.
+
 Verify the Java version on your system with `java -version`.
 
 ### Operating system
@@ -70,13 +74,16 @@ Trino Gateway requires a MySQL, PostgreSQL, or Oracle database. Database
 initialization is performed automatically when the Trino Gateway process
 starts. Migrations are performed using `Flyway`.
 
-The migration files can viewed in the `gateway-ha/src/main/resources/` folder.
+The migration files can be viewed in the `gateway-ha/src/main/resources/` folder.
 Each database type supported has its own sub-folder.
 
 The files are also included in the JAR file.
 
 If you do not want migrations to be performed automatically on startup, then
 you can set `runMigrationsEnabled` to `false` in the data store configuration.
+Migrations are activated by default, and deactivating them is rarely necessary.
+With migrations deactivated, you must apply any new migration files to the
+database manually before each upgrade of Trino Gateway.
 
 You can also disable query history recording to the database by setting
 `queryHistoryEnabled` to `false`. This can be useful in scenarios where you
@@ -113,7 +120,6 @@ dataStore:
   password: PASSWORD
   driver: org.postgresql.Driver
   queryHistoryHoursRetention: 24
-  runMigrationsEnabled: false
   queryHistoryEnabled: true  # Set to false to disable query history recording
   queryHistoryMaxQueryTextLength: 10000  # Optional: truncate stored query text
   maxPoolSize: 10            # Optional: enables JDBC connection pooling for the data store
@@ -150,12 +156,60 @@ the lock and run the database migrations with `Flyway`. Other Trino Gateway
 instances might fail during startup while migrations are running but once migrations
 are completed they will start as expected.
 
+### Query history write buffer
+
+By default, Trino Gateway writes a query history record to the database as part
+of routing each query. When the database is unavailable, the query is still
+routed, but the record is lost. Configure the write buffer to preserve the
+records during a temporary database outage. A query history record that fails
+to write because of a connection problem is buffered in memory. A background
+task retries writing all buffered records at every `flushInterval`, so they are
+persisted shortly after the database is reachable again.
+
+```yaml
+writeBuffer:
+  enabled: true
+  maxCapacity: 10000
+  flushInterval: 2s
+```
+
+The buffer is deactivated by default. It holds at most `maxCapacity` records,
+with a default of `10000`, so memory use is bounded even during a prolonged
+outage. This limits the memory overhead to a few megabytes of query history
+records, while covering a multi-minute outage at typical query rates. Use
+`queryHistoryMaxQueryTextLength` to bound the size of each record when large
+query text values are common, since records are truncated before they are
+buffered. When the buffer is full, the oldest record is dropped to make room for
+a new one, and an error is logged.
+
+The first query that fails to write its record waits for the database
+connection timeout before the record is buffered. While the buffer holds
+records, Trino Gateway buffers new records directly without connecting to the
+database, so later queries are not delayed. Writes go to the database again once
+the background task has flushed the buffer.
+
+The flush of all buffered records is attempted at the configured
+`flushInterval`, with a default of `2s`, so buffered history becomes visible
+shortly after the database recovers, without adding significant load. The value
+accepts Airlift-style durations such as `500ms` or `10s`. A buffered record that
+fails to write for a reason other than a connection problem, such as a duplicate
+query ID, is dropped and an error is logged.
+
+Trino Gateway attempts a final flush of the buffered records on shutdown. If the
+database is still unavailable, the remaining records are lost, and an error with
+their number is logged.
+
 ### Trino clusters
 
-The proxied Trino clusters behind the Trino Gateway must support the Trino JDBC
-driver and the Trino REST API for cluster and node health information.
-Typically, this means that Trino versions 354 and higher should work, however
-newer Trino versions are strongly recommended.
+Use the latest Trino release for the Trino clusters behind Trino Gateway. Each
+Trino Gateway release is tested with a recent Trino release, and its default
+configuration works with the latest Trino release at the time of the Trino
+Gateway release.
+
+The Trino clusters must support the Trino client protocol and the Trino REST API
+for cluster and node health information. Trino 354 and higher work, but some
+features need newer releases or different configuration. See
+[Trino version compatibility](#trino-version-compatibility).
 
 Trino-derived projects and platforms may work if the Trino JDBC driver and the
 REST API are supported. For example, Starburst Galaxy and Starburst Enterprise
@@ -198,6 +252,33 @@ routing:
 ```
 
 Find more information in [the related Trino documentation](https://trino.io/docs/current/security/tls.html#use-a-load-balancer-to-terminate-tls-https).
+
+If users access the Trino Web UI through Trino Gateway, set the same
+`web-ui.shared-secret` on all clusters in a routing group:
+
+```properties
+web-ui.shared-secret=<the same high entropy string on all clusters>
+```
+
+Trino Gateway routes the requests of the Web UI to any cluster in the routing
+group, and the requests for a query to the cluster that runs it. Without a
+shared secret, the session cookie from a form login is only valid on the cluster
+that issued it, and the other clusters reject requests with `401`. Pages
+such as the cluster overview show the data of the cluster that answers the
+request. Find more information in
+[the Trino Web UI properties](https://trino.io/docs/current/admin/properties-web-interface.html).
+
+With OAuth 2.0 authentication, the Web UI does not use the shared secret:
+
+- Without refresh tokens, each cluster validates the access token in the
+  session cookie with the identity provider, and no shared configuration is
+  needed.
+- With refresh tokens, the session cookie is encrypted with
+  `http-server.authentication.oauth2.refresh-tokens.secret-key`, so set the
+  same key on all clusters in the routing group. The cookie also contains the
+  Trino version of the issuing cluster, so only clusters on the same Trino
+  release accept it. Other clusters send the user to the login again, for
+  example during a rolling upgrade of the routing group.
 
 ## Configuration
 
@@ -255,35 +336,89 @@ routing:
 ```
 
 Pins are recorded in the `oauth2_routing` table so they are shared across
-gateway instances. This table is created automatically by the database
-migrations run on startup (see [Backend database](#backend-database)), so no
-separate database or manual setup is required as long as migrations are enabled.
-If you have set `runMigrationsEnabled` to `false`, the table is not created for
-you: you must provision it manually using the DDL below, otherwise pins cannot
-be persisted and OAuth2 routing silently falls back to normal routing. For
-reference, the DDL (identical for MySQL and PostgreSQL; Oracle uses `NUMBER` for
-the `created` column) is:
+gateway instances. Each pin is keyed by `pin_key`, a hash of the handshake id.
+The table is created automatically by the database migrations run on startup
+(see [Backend database](#backend-database)), so no separate database or manual
+setup is required as long as migrations are enabled. If you have set
+`runMigrationsEnabled` to `false`, the table is not created for you: you must
+provision it manually using the DDL below, otherwise pins cannot be persisted
+and OAuth2 routing silently falls back to normal routing. For reference, the
+DDL (identical for MySQL and PostgreSQL; Oracle uses `NUMBER` for the
+`created` column) is:
 
 ```sql
 CREATE TABLE IF NOT EXISTS oauth2_routing (
-oauth_id VARCHAR(256) PRIMARY KEY,
+pin_key CHAR(64) PRIMARY KEY,
 backend_url VARCHAR (256),
 created bigint
 );
 CREATE INDEX oauth2_routing_created_idx ON oauth2_routing(created);
 ```
 
-If the pinned coordinator becomes unhealthy or inactive, the pin is dropped
-and the client is forced to re-authenticate, since the handshake cannot be
-recovered on another backend.
+Earlier builds of this fork named the key column `oauth_id`. The migrations run
+on startup convert that table. With `runMigrationsEnabled` set to `false`,
+convert it before upgrading. This ends the logins that are in progress:
 
-Stored pins are retained for 1 hour by default, and are pruned automatically.
-The retention period can be adjusted (as a duration with a time unit) with:
+```sql
+DELETE FROM oauth2_routing;
+-- On MySQL before 8.0: CHANGE COLUMN oauth_id pin_key VARCHAR(256) NOT NULL
+ALTER TABLE oauth2_routing RENAME COLUMN oauth_id TO pin_key;
+```
+
+On PostgreSQL, earlier builds also numbered this fork's migrations differently.
+Run the `MigrateFromEnvironment` entry point of the release artifact instead of
+plain Flyway, because it also renumbers the recorded migrations.
+
+A pin is dropped, and the client is forced to re-authenticate, only when its
+coordinator is deactivated or removed. In pooled mode, a pin is also dropped
+when the pinned member becomes unavailable. Otherwise the request goes to the
+pinned coordinator whatever its health status, since no other coordinator can
+finish the handshake. If that coordinator is down, the request fails with `502`
+and the pin is removed after the retention period. The Trino CLI and JDBC driver
+retry a `502` while they poll for the token, so they wait until their external
+authentication timeout, 2 minutes by default. A new login gets a new handshake
+id and is not affected.
+
+Pins are written on `401` responses to unauthenticated requests, so writes are
+rate-limited per gateway instance. Over the limit, the pin is not written, the
+rest of that handshake is routed normally and may fail, and the
+`PinWriteRateLimited` counter of the
+`io.trino.gateway.ha.router:name=OAuth2RoutingStats` JMX bean is incremented.
+The limit is shared by all clients of the instance, so a flood of
+unauthenticated requests above it also stops real logins from being pinned. To
+avoid that, raise the limit or rate-limit anonymous traffic in front of the
+gateway. Adjust the limit with:
+
+```yaml
+routing:
+  oauth2RoutingMaxPinWritesPerSecond: 2000
+```
+
+The limit is an average, so an instance that was idle can briefly write up to
+about twice as many pins in one second.
+
+Stored pins are retained for 20 minutes by default and are removed by a sweep
+that runs every 5 minutes. Keep the
+retention above the coordinators'
+`http-server.authentication.oauth2.challenge-timeout` (15 minutes by default),
+so a pin is not removed while its handshake can still complete. Trino Gateway
+logs a warning if the retention is 15 minutes or less:
 
 ```yaml
 dataStore:
-  oauth2RoutingRetention: "1h"    # e.g. "90s", "10m", "2h"
+  oauth2RoutingRetention: "1h"    # e.g. "30m", "1h"
 ```
+
+The sweep only runs while `oauth2RoutingEnabled` is set. If you turn OAuth2
+routing off, remove the remaining pins with `DELETE FROM oauth2_routing`.
+
+Trino Gateway keeps the handshake ids out of its own log lines, but the
+[HTTP request log](https://trino.io/docs/current/admin/properties-logging.html#http-server-log-enabled)
+(`http-server.log.enabled`, on by default) records the raw path and query of
+every request, including the `authId`, the `authIdHash`, and the callback's
+`code` and `state`. Anyone who can read that log while a login is in progress
+can take it over, so restrict access to the log or disable it when OAuth2
+routing is enabled.
 
 Order pooled members by load (queued queries plus running queries, with extra
 weight for memory pressure, optionally normalized by worker count when every
@@ -365,6 +500,27 @@ The following pages are available:
 - `history`
 - `routing-rules`
 
+### Link queries to the Trino Web UI
+
+The query history page links each query to the Web UI of its backend. Trino 483
+replaced the Web UI, and the query page moved. By default, the links point to
+the query page of the current Web UI. If your clusters run Trino 482 or
+earlier, set `queryLinkType` to `QUERY_HTML`:
+
+```yaml
+uiConfiguration:
+  queryLinkType: QUERY_HTML
+```
+
+- `HASH_ROUTE` links to `/ui/#/queries/<queryId>`, the query page of the
+  default Web UI in Trino 483 and later. This is the default.
+- `QUERY_HTML` links to `/ui/query.html?<queryId>`, the query page of Trino 482
+  and earlier. On Trino 483 and later, this page returns 404, even with
+  `web-ui.legacy.enabled`.
+
+The setting applies to all backends. If your clusters run Trino releases on both
+sides of 483, links to one of the groups do not open the query.
+
 ## Configure behind a load balancer
 
 A possible deployment of Trino Gateway is to run multiple instances of Trino
@@ -401,12 +557,70 @@ different host or protocol to Trino than the one the Gateway routed.
 ## Configure larger proxy response size
 
 Trino Gateway reads the response from Trino in bytes (up to 32MB by default).
-It can be configured by setting:
+Responses larger than this limit fail with a `502 Bad Gateway` error instead
+of being forwarded truncated. The proxy HTTP client also limits the response
+size with `proxy.http-client.max-response-content-length` in `serverConfig`,
+16MB by default, so increase both to allow larger responses. `responseSize`
+can be configured by setting:
 
 ```yaml
 proxyResponseConfiguration:
   responseSize: 50MB
 ```
+
+## Configure the maximum request size
+
+Trino Gateway reads the body of each request into memory, up to 4MB by default.
+The limit covers the default
+[maximum query length](https://trino.io/docs/current/admin/properties-query-management.html#query-max-length)
+of 1,000,000 characters in Trino. It applies to the body after decompression,
+and to all requests, including the requests to the web UI and the
+[Gateway API](gateway-api.md). Trino Gateway rejects requests with a larger
+body with HTTP status 413.
+
+If you increase `query.max-length` in Trino, increase the limit in Trino
+Gateway to match. If routing rules use the request analyzer, also increase
+`requestAnalyzerConfig.maxBodySize`, which limits the number of characters
+that are analyzed:
+
+```yaml
+proxyRequestConfiguration:
+  requestSize: 16MB
+requestAnalyzerConfig:
+  maxBodySize: 4000000
+```
+
+## Configure HTTP compression
+
+Trino Gateway requests gzip compressed responses from the Trino clusters and
+decompresses them before they are returned to the client. Trino Gateway
+compresses the responses for clients that send an `Accept-Encoding` header,
+with gzip, brotli, or zstd.
+
+The response size limits apply to the decompressed response, so compression
+does not raise them. The same applies to the request size limit in
+`proxyRequestConfiguration`. Responses larger than
+`proxy.http-client.max-response-content-length` in `serverConfig`, 16MB by
+default, fail with a `Buffering capacity exceeded` error. Increase it together
+with `responseSize` in `proxyResponseConfiguration` to allow larger responses.
+
+Configure the compression between Trino Gateway and the Trino clusters with the
+`proxy.http-client` properties in `serverConfig`, and the compression between
+the clients and Trino Gateway with the `http-server` properties:
+
+```yaml
+serverConfig:
+  proxy.http-client.gzip-compression.enabled: true
+  proxy.http-client.brotli-compression.enabled: false
+  proxy.http-client.zstd-compression.enabled: false
+  http-server.gzip-compression.enabled: true
+  http-server.brotli-compression.enabled: true
+  http-server.zstd-compression.enabled: true
+```
+
+The values in the preceding example are the defaults. Set the three
+`http-server` properties to `false` to disable all compression of the responses
+to the clients.
 
 ## Running Trino Gateway
 
@@ -538,11 +752,41 @@ reference documentation](https://github.com/trinodb/charts/blob/main/charts/gate
 The Trino Gateway periodically performs health checks and maintains
 an in-memory TrinoStatus for each backend. If a backend fails a health check,
 it is marked as UNHEALTHY, and the Trino Gateway stops routing requests to it.
+A health check that does not complete within the monitor `taskDelay` is
+cancelled, and the backend is marked as UNHEALTHY. A health check that does not
+start within the `taskDelay`, because all monitor threads are busy, is cancelled,
+and the backend keeps its previous TrinoStatus. The health checks run in a
+random order in each cycle, so the same backends do not wait for a monitor
+thread in every cycle. The `threadPoolSize` in the `monitor` node sets the number
+of monitor threads, 20 by default. Set it to at least the number of backends, so
+that every health check can start in each cycle.
+
+Health checks do not follow redirects. A Trino coordinator answers the health
+check requests without a redirect, so a redirect counts as a failed health
+check, and the Trino cluster is marked as UNHEALTHY, or as UNKNOWN with the
+`UI_API` monitor. Set `proxyTo` to a URL that serves Trino without a redirect,
+for example the `https://` URL when a load balancer in front of the Trino
+cluster redirects HTTP to HTTPS. A load balancer
+that forwards the requests, including one that terminates TLS and connects to
+the coordinator over HTTP, works without a change.
 
 It is important to distinguish TrinoStatus from the active/inactive
 state of a backend. The active/inactive state indicates whether a backend is
 manually turned on or off, whereas TrinoStatus is programmatically determined
 by the health check process.
+
+By default, health checks are only performed on backends that are marked as
+active, and inactive backends report an `UNKNOWN` TrinoStatus. Set
+`checkInactiveBackends` to `true` to also check inactive backends, so that
+their TrinoStatus is up to date in the UI before they are activated. Inactive
+backends never receive traffic, regardless of their TrinoStatus. With the pooled
+lifecycle enabled, inactive backends are always checked, because pool members do
+not use the active state.
+
+```yaml
+monitor:
+  checkInactiveBackends: true
+```
 
 See [TrinoStatus](routing-rules.md#trinostatus) for more details on
 what each Trino status means.
@@ -576,18 +820,32 @@ to one of the following values.
 #### INFO_API (default)
 
 By default Trino Gateway uses the `v1/info` REST endpoint. A successful check is
-defined as a 200 response with `starting: false`. Connection timeout parameters
-can be defined through the `monitor` node, for example
+defined as a 200 response with `starting: false`. For Trino 477 and later, the
+check also reads the coordinator ID, which Trino Gateway uses to
+[route requests for unknown query IDs](routing-logic.md#routing-based-on-query-identifier-default).
+The check uses the `monitor`
+HTTP client, so its timeouts are set with the `monitor.http-client` properties
+in `serverConfig`. The `METRICS` and `JMX` monitors use the same HTTP client,
+so these properties apply to them too. How often the checks run is set with
+`taskDelay` in the `monitor` node, 1 minute by default. For example
 
 ```yaml
+serverConfig:
+  monitor.http-client.connect-timeout: 5s
+  monitor.http-client.request-timeout: 10s
+  monitor.http-client.idle-timeout: 10s
 monitor:
-  connectTimeoutSeconds: 5
-  requestTimeoutSeconds: 10
-  idleTimeoutSeconds: 1
+  taskDelay: 30s
   retries: 1
 ```
 
-All timeout parameters are optional.
+All parameters are optional. The defaults are `connect-timeout` 5s,
+`request-timeout` 5m and `idle-timeout` 1m, so without them a backend that
+stops responding is only marked `UNHEALTHY` after 1 minute. A backend whose
+check times out is marked `UNHEALTHY`. The status of each backend is updated as
+soon as its check completes, so a backend that stops responding does not delay
+the status of the other backends. `retries` only applies to 502, 503, and 504
+responses.
 
 #### METRICS
 
@@ -633,7 +891,7 @@ the only metric populated is:
 ```yaml
 monitor:
     metricMinimumValues:
-        trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount: 1
+        trino_node_name_CoordinatorNodeManager_ActiveNodeCount: 1
 ```
 
 This requires the cluster to have at least one active worker node in order to be considered
@@ -644,10 +902,18 @@ Collections, set
 ```yaml
 monitor:
     metricMinimumValues:
-        trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount: 10
+        trino_node_name_CoordinatorNodeManager_ActiveNodeCount: 10
     metricMaximumValues:
         io_airlift_stats_name_GcMonitor_MajorGc_FiveMinutes_count: 2
 ```
+
+Trino 477 renamed the active node count metric from
+`trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount` to
+`trino_node_name_CoordinatorNodeManager_ActiveNodeCount`. The monitor accepts
+either name for this metric, whichever one you configure, so one configuration
+monitors clusters on both sides of Trino 477. See
+[Trino version compatibility](#trino-version-compatibility) for the full
+picture.
 
 #### JDBC
 
@@ -656,10 +922,10 @@ information. It is required for the query count based routing strategy. This is
 recommended over `UI_API` since it does not restrict the Web UI authentication
 method of backend clusters.
 
-Trino Gateway uses `explicitPrepare=false` by default. This property was introduced
-in Trino 431, and uses a single query for prepared statements, instead of a
-`PREPARE/EXECUTE` pair. If you are using the JDBC health check option with older
-versions of Trino, set
+Trino Gateway uses `explicitPrepare=false` by default. With this setting,
+prepared statements run as a single `EXECUTE IMMEDIATE` query, instead of a
+`PREPARE` and `EXECUTE` pair. Trino 418 added `EXECUTE IMMEDIATE`. If you use
+the JDBC health check with Trino 417 or earlier, set
 ```yaml
 monitor:
    explicitPrepare: true
@@ -700,6 +966,17 @@ Refer to [Pooled routing](pooled-routing.md#prometheus-load-source).
 The monitor type `JMX` can be used as an alternative to collect cluster information,
 which is required for the `QueryCountBasedRouterProvider`. This uses the `v1/jmx/mbean`
 endpoint on Trino clusters.
+
+> **This monitor does not work with Trino 477 and later.** Trino 477 renamed the
+> `DiscoveryNodeManager` MBean it reads, and Trino 480 removed the `v1/jmx/mbean`
+> endpoint it depends on. That endpoint is not part of
+> the documented [Trino JMX interface](https://trino.io/docs/current/admin/jmx.html),
+> which covers RMI access only. Use the `METRICS` monitor, which reads the
+> OpenMetrics endpoint of each cluster, instead. To check other MBean values,
+> export them on that endpoint with the `openmetrics.jmx-object-names` property
+> of each Trino cluster, and set limits for them with `metricMinimumValues` and
+> `metricMaximumValues`. See
+> [Trino version compatibility](#trino-version-compatibility).
 
 To enable this:
 
@@ -747,11 +1024,90 @@ queued queries, and worker nodes information.
 
 #### UI_API
 
-This pulls cluster information from the `ui/api/stats` REST endpoint. This is
-supported for legacy reasons and may be deprecated in the future. It is only
+This pulls cluster information from the `ui/api/stats` REST endpoint. It is only
 supported for backend clusters with `web-ui.authentication.type=FORM`. Set
 a username and password using `backendState` as with the `JDBC` option.
+The monitor requires a session cookie from the login, so a cluster with another
+Web UI authentication type, such as `fixed`, is reported as `UNKNOWN`. Use
+`INFO_API` or `JDBC` for such clusters.
+
+The monitor detects the Web UI login resource of each backend cluster. It first
+posts a JSON request body to `/ui/auth/login`, the login resource of the Web UI
+in Trino 483 and later. When that returns no session cookie, it posts a form
+encoded request body to `/ui/login`, the login resource in Trino 482 and
+earlier. The monitor remembers the login resource that works for each cluster,
+so one configuration monitors clusters on different Trino versions, for example
+during an upgrade of one cluster at a time.
+
+The monitor does not use `/ui/legacy/login`, which belongs to the previous Web
+UI in Trino 483 and later.
 
 #### NOOP
 
 This option disables health checks.
+
+### Trino version compatibility
+
+Use the latest Trino release where possible. Some Trino Gateway features depend
+on Trino interfaces that changed between Trino releases, and the following
+sections list the differences.
+
+#### Health checks
+
+The following table summarizes which monitor types work against which Trino
+versions.
+
+| Monitor type | Trino 406 and earlier | 407 to 417 | 418 to 476 | 477 to 479 | 480 to 482 | 483 and later |
+|---|---|---|---|---|---|---|
+| `INFO_API` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `JDBC` | With `explicitPrepare: true` | With `explicitPrepare: true` | Yes | Yes | Yes | Yes |
+| `METRICS` | No | Yes | Yes | Yes | Yes | Yes |
+| `JMX` | Yes | Yes | Yes | No | No | No |
+| `UI_API` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `NOOP` | Not applicable | Not applicable | Not applicable | Not applicable | Not applicable | Not applicable |
+
+The causes are:
+
+- Trino 407 added the OpenMetrics endpoint `/metrics` that the `METRICS`
+  monitor reads.
+- Trino 418 added `EXECUTE IMMEDIATE`, which the `JDBC` monitor uses by
+  default. The monitor needs `explicitPrepare: true` for Trino 417 and earlier,
+  as described in [JDBC](#jdbc).
+- Trino 477 renamed the active node count metric used by the `METRICS` monitor.
+  The monitor accepts either name.
+- Trino 477 renamed the `DiscoveryNodeManager` MBean that the `JMX` monitor
+  reads, and Trino 480 removed the `v1/jmx/mbean` endpoint it depends on. That
+  endpoint was never part of the documented Trino JMX interface.
+- Trino 483 replaced the previous Web UI with the preview Web UI, which changed
+  the login resource that the `UI_API` monitor uses. The monitor detects the
+  login resource of each cluster.
+
+`INFO_API`, `JDBC`, `METRICS`, and `UI_API` work with clusters on any of the
+Trino versions they support in the same deployment. `INFO_API` and `JDBC` use
+stable, documented Trino interfaces. Note that the `QueryCountBasedRouter`
+requires either `METRICS` or `JDBC`.
+
+Monitor configuration applies to all backends, so a deployment with clusters on
+Trino 477 or later cannot use `JMX`.
+
+#### Query links in the web UI
+
+Trino 483 replaced the Web UI and moved its query page. By default, the query
+links point to the query page of Trino 483 and later. Set `queryLinkType` to
+`QUERY_HTML` for clusters on Trino 482 and earlier, as described in
+[Link queries to the Trino Web UI](#link-queries-to-the-trino-web-ui).
+
+#### User from OAuth 2.0 refresh tokens
+
+Trino 388 added OAuth 2.0 refresh tokens. The request analyzer reads the user
+from them with `oauthRefreshTokensSecretKey`, as described in the
+[routing rules documentation](routing-rules.md). Trino 421 changed how the
+tokens are encrypted, and Trino Gateway reads the tokens of Trino releases
+before and after that change.
+
+#### SQL parsing in the request analyzer
+
+The request analyzer parses SQL with the SQL parser of a recent Trino release.
+A query that the parser does not support is still proxied to the Trino cluster,
+but the query properties that routing rules use are not available for it, and
+`errorMessage()` returns the parser error.

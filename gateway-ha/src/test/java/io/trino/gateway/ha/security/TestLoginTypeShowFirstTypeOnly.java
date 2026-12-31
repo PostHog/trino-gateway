@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.security;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.trino.gateway.ha.HaGatewayLauncher;
 import io.trino.gateway.ha.HaGatewayTestUtils;
 import okhttp3.MediaType;
@@ -26,7 +24,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
 import java.io.IOException;
@@ -36,19 +38,19 @@ import java.util.Base64;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Verifies {@code authentication.showFirstTypeOnly}: when enabled, {@code /loginType}
- * advertises only the first configured method (so the login page renders a single
- * method), while the {@code ChainedAuthFilter} is unaffected — API clients keep their
- * multi-method fallback, so form/basic credentials still authenticate even though the
- * login page only offers oauth.
- */
+/// Verifies `authentication.showFirstTypeOnly`: when enabled, `/loginType`
+/// advertises only the first configured method (so the login page renders a single
+/// method), while the `ChainedAuthFilter` is unaffected — API clients keep their
+/// multi-method fallback, so form/basic credentials still authenticate even though the
+/// login page only offers oauth.
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestLoginTypeShowFirstTypeOnly
 {
     private static final OkHttpClient httpClient = new OkHttpClient();
     private static final ObjectMapper objectMapper = new ObjectMapper();
-    private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     private final int routerPort = 25001 + (int) (Math.random() * 1000);
 
@@ -56,8 +58,7 @@ final class TestLoginTypeShowFirstTypeOnly
     void setup()
             throws Exception
     {
-        postgresql.start();
-        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "auth/oauth-and-form-show-first-only-test-config.yml");
+        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(POSTGRESQL, routerPort, "auth/oauth-and-form-show-first-only-test-config.yml");
         String[] args = {testConfigFile.getAbsolutePath()};
         HaGatewayLauncher.main(args);
     }
@@ -72,7 +73,7 @@ final class TestLoginTypeShowFirstTypeOnly
             JsonNode data = objectMapper.readTree(response.body().string()).get("data");
             assertThat(data.isArray()).isTrue();
             assertThat(data.size()).isEqualTo(1);
-            assertThat(data.get(0).asText()).isEqualTo("oauth");
+            assertThat(data.get(0).asString()).isEqualTo("oauth");
         }
     }
 
@@ -85,7 +86,7 @@ final class TestLoginTypeShowFirstTypeOnly
             assertThat(response.code()).isEqualTo(200);
             JsonNode roles = objectMapper.readTree(response.body().string()).get("data").get("roles");
             assertThat(roles.isArray()).isTrue();
-            assertThat(roles).extracting(JsonNode::asText).contains("ADMIN", "USER");
+            assertThat(roles).extracting(JsonNode::asString).contains("ADMIN", "USER");
         }
     }
 

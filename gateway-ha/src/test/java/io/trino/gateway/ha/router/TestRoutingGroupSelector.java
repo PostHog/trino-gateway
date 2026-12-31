@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.compress.v3.zstd.ZstdCompressor;
 import io.airlift.units.Duration;
 import io.trino.gateway.ha.config.RequestAnalyzerConfig;
+import io.trino.gateway.ha.router.schema.RoutingSelectorResponse;
 import io.trino.gateway.ha.util.QueryRequestMock;
 import io.trino.sql.tree.QualifiedName;
 import jakarta.servlet.http.HttpServletRequest;
@@ -47,10 +48,12 @@ import java.util.stream.Stream;
 import static com.google.common.io.BaseEncoding.base64Url;
 import static io.trino.gateway.ha.handler.HttpUtils.TRINO_QUERY_PROPERTIES;
 import static io.trino.gateway.ha.router.RoutingGroupSelector.ROUTING_GROUP_HEADER;
+import static io.trino.gateway.ha.router.TrinoRequestUser.TRINO_USER_HEADER_NAME;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -115,6 +118,47 @@ final class TestRoutingGroupSelector
                 .getHttpServletRequest();
         String routingGroup = routingGroupSelector.findRoutingDestination(mockRequest).routingGroup();
         assertThat(routingGroup).isEqualTo("etl");
+    }
+
+    @Test
+    void testRejectReasonForMatchedUser()
+    {
+        RoutingGroupSelector routingGroupSelector =
+                RoutingGroupSelector.byRoutingRulesEngine(
+                        "src/test/resources/rules/routing_rules_reject.yml",
+                        oneHourRefreshPeriod,
+                        requestAnalyzerConfig);
+
+        String encodedUsernamePassword = Base64.getEncoder().encodeToString("etl-bot:secret".getBytes(UTF_8));
+        HttpServletRequest mockRequest = new QueryRequestMock()
+                .httpHeader("Authorization", "Basic " + encodedUsernamePassword)
+                .requestAnalyzerConfig(requestAnalyzerConfig)
+                .getHttpServletRequest();
+
+        RoutingSelectorResponse response = routingGroupSelector.findRoutingDestination(mockRequest);
+
+        assertThat(response.rejectReason()).isEqualTo("Queries from etl-bot are paused");
+        assertThat(response.routingGroup()).isEqualTo("adhoc");
+    }
+
+    @Test
+    void testNoRejectReasonForOtherUser()
+    {
+        RoutingGroupSelector routingGroupSelector =
+                RoutingGroupSelector.byRoutingRulesEngine(
+                        "src/test/resources/rules/routing_rules_reject.yml",
+                        oneHourRefreshPeriod,
+                        requestAnalyzerConfig);
+
+        HttpServletRequest mockRequest = new QueryRequestMock()
+                .httpHeader(TRINO_USER_HEADER_NAME, "will")
+                .requestAnalyzerConfig(requestAnalyzerConfig)
+                .getHttpServletRequest();
+
+        RoutingSelectorResponse response = routingGroupSelector.findRoutingDestination(mockRequest);
+
+        assertThat(response.rejectReason()).isNull();
+        assertThat(response.routingGroup()).isEqualTo("adhoc");
     }
 
     @Test
@@ -500,6 +544,7 @@ final class TestRoutingGroupSelector
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void testByRoutingRulesEngineFileChange()
             throws Exception
     {
@@ -517,36 +562,99 @@ final class TestRoutingGroupSelector
                     - "result.put(\\"routingGroup\\", \\"etl\\")\"""");
         }
 
-        Duration refreshPeriod = new Duration(1, MILLISECONDS);
-        RoutingGroupSelector routingGroupSelector =
-                RoutingGroupSelector.byRoutingRulesEngine(file.getPath(), refreshPeriod, requestAnalyzerConfig);
+        Duration refreshPeriod = new Duration(50, MILLISECONDS);
+        // Construction alone loads the rules, as before rules were loaded in the background
+        FileBasedRoutingGroupSelector routingGroupSelector =
+                new FileBasedRoutingGroupSelector(file.getPath(), refreshPeriod, requestAnalyzerConfig);
+        try {
+            HttpServletRequest mockRequest = new QueryRequestMock()
+                    .httpHeader(TRINO_SOURCE_HEADER, "airflow")
+                    .requestAnalyzerConfig(requestAnalyzerConfig)
+                    .getHttpServletRequest();
+
+            String routingGroup = routingGroupSelector.findRoutingDestination(mockRequest).routingGroup();
+            assertThat(routingGroup).isEqualTo("etl");
+
+            try (BufferedWriter writer = Files.newBufferedWriter(tempPath, UTF_8)) {
+                writer.write(
+                        """
+                        ---
+                        name: "airflow2"
+                        description: "updated rule"
+                        condition: "request.getHeader(\\"X-Trino-Source\\") == \\"airflow\\""
+                        actions:
+                        - "result.put(\\"routingGroup\\", \\"etl2\\")\""""); // change from etl to etl2
+            }
+
+            // Trigger refresh and wait for it to complete
+            routingGroupSelector.triggerRefresh().get();
+
+            when(mockRequest.getHeader(TRINO_SOURCE_HEADER)).thenReturn("airflow");
+            routingGroup = routingGroupSelector.findRoutingDestination(mockRequest).routingGroup();
+
+            assertThat(routingGroup).isEqualTo("etl2");
+        }
+        finally {
+            routingGroupSelector.stop();
+            Files.deleteIfExists(tempPath);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void testByRoutingRulesEngineRuleThatFailsToCompile()
+            throws Exception
+    {
+        Path tempPath = Files.createTempFile("routing_rules", ".yml");
+        File file = tempPath.toFile();
+        try (BufferedWriter writer = Files.newBufferedWriter(tempPath, UTF_8)) {
+            writer.write(
+                    """
+                    ---
+                    name: "good"
+                    condition: "request.getHeader(\\"X-Trino-Source\\") == \\"airflow\\""
+                    actions:
+                    - "result.put(\\"routingGroup\\", \\"etl\\")"
+                    ---
+                    name: "broken"
+                    condition: "request.getHeader("
+                    actions:
+                    - "result.put(\\"routingGroup\\", \\"broken\\")"
+                    """);
+        }
 
         HttpServletRequest mockRequest = new QueryRequestMock()
                 .httpHeader(TRINO_SOURCE_HEADER, "airflow")
                 .requestAnalyzerConfig(requestAnalyzerConfig)
                 .getHttpServletRequest();
 
-        String routingGroup = routingGroupSelector.findRoutingDestination(mockRequest).routingGroup();
-        assertThat(routingGroup).isEqualTo("etl");
-
-        try (BufferedWriter writer = Files.newBufferedWriter(tempPath, UTF_8)) {
-            writer.write(
-                    """
-                    ---
-                    name: "airflow2"
-                    description: "updated rule"
-                    condition: "request.getHeader(\\"X-Trino-Source\\") == \\"airflow\\""
-                    actions:
-                    - "result.put(\\"routingGroup\\", \\"etl2\\")\""""); // change from etl to etl2
+        // By default, a broken rule fails requests
+        FileBasedRoutingGroupSelector failingSelector =
+                new FileBasedRoutingGroupSelector(file.getPath(), new Duration(1, HOURS), requestAnalyzerConfig);
+        try {
+            assertThatThrownBy(() -> failingSelector.findRoutingDestination(mockRequest))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(failingSelector.getSkippedRulesCount()).isEqualTo(1);
+            assertThat(failingSelector.getRefreshFailures()).isEqualTo(1);
         }
-        Thread.sleep(2 * refreshPeriod.toMillis());
+        finally {
+            failingSelector.stop();
+        }
 
-        when(mockRequest.getHeader(TRINO_SOURCE_HEADER)).thenReturn("airflow");
-        routingGroup = routingGroupSelector.findRoutingDestination(mockRequest).routingGroup();
-
-        assertThat(routingGroup).isEqualTo("etl2");
-
-        file.deleteOnExit();
+        // With failOnInvalidRule disabled, the broken rule is skipped and the valid rule still applies
+        RulesEngineRoutingGroupSelector skippingSelector = new RulesEngineRoutingGroupSelector(
+                new FileRoutingRulesStore(file.getPath()), new Duration(1, HOURS), false, requestAnalyzerConfig);
+        skippingSelector.start();
+        try {
+            assertThat(skippingSelector.findRoutingDestination(mockRequest).routingGroup()).isEqualTo("etl");
+            assertThat(skippingSelector.getLoadedRulesCount()).isEqualTo(1);
+            assertThat(skippingSelector.getSkippedRulesCount()).isEqualTo(1);
+            assertThat(skippingSelector.getRefreshFailures()).isZero();
+        }
+        finally {
+            skippingSelector.stop();
+            Files.deleteIfExists(tempPath);
+        }
     }
 
     private Stream<Arguments> provideTableExtractionQueries()
@@ -609,6 +717,26 @@ final class TestRoutingGroupSelector
                         ImmutableSet.of("cat"),
                         ImmutableSet.of("schem", "schem2"),
                         ImmutableSet.of(QualifiedName.of("cat", "schem", "vw"), QualifiedName.of("cat", "schem2", "vw2"))),
+                Arguments.of(
+                        "ALTER TABLE cat.schem.tbl RENAME TO cat.schem2.tbl2",
+                        ImmutableSet.of("cat"),
+                        ImmutableSet.of("schem", "schem2"),
+                        ImmutableSet.of(QualifiedName.of("cat", "schem", "tbl"), QualifiedName.of("cat", "schem2", "tbl2"))),
+                Arguments.of(
+                        "ALTER VIEW cat.schem.vw RENAME TO cat.schem2.vw2",
+                        ImmutableSet.of("cat"),
+                        ImmutableSet.of("schem", "schem2"),
+                        ImmutableSet.of(QualifiedName.of("cat", "schem", "vw"), QualifiedName.of("cat", "schem2", "vw2"))),
+                Arguments.of(
+                        "ALTER MATERIALIZED VIEW cat.mvschem.mv RENAME TO mvschem2.mv2",
+                        ImmutableSet.of("cat"),
+                        ImmutableSet.of("mvschem", "mvschem2"),
+                        ImmutableSet.of(QualifiedName.of("cat", "mvschem", "mv"), QualifiedName.of("cat", "mvschem2", "mv2"))),
+                Arguments.of(
+                        "ALTER MATERIALIZED VIEW cat.mvschem.mv RENAME TO mv2",
+                        ImmutableSet.of("cat"),
+                        ImmutableSet.of("mvschem"),
+                        ImmutableSet.of(QualifiedName.of("cat", "mvschem", "mv"), QualifiedName.of("cat", "mvschem", "mv2"))),
                 Arguments.of(
                         "ALTER TABLE cat.schem.tbl SET PROPERTIES property_name = 'expression'",
                         ImmutableSet.of("cat"),

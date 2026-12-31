@@ -35,9 +35,7 @@ import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
-/**
- * Retries complete database operations, never individual statements in an aborted transaction.
- */
+/// Retries complete database operations, never individual statements in an aborted transaction.
 public final class GatewayDatabase
 {
     private static final Logger log = Logger.get(GatewayDatabase.class);
@@ -248,7 +246,7 @@ public final class GatewayDatabase
             catch (SQLException deadline) {
                 if (lastFailure == null) {
                     logFailure(operation, entered.get(), 0, "PHASE_DEADLINE", "NONE", "NONE", 0);
-                    throw new IllegalStateException("Database phase deadline expired before the initial attempt");
+                    throw new PhaseDeadlineExpiredException();
                 }
                 SQLException sql = sqlFailure(lastFailure);
                 logFailure(
@@ -350,5 +348,16 @@ public final class GatewayDatabase
     private static String safeState(String state)
     {
         return state != null && state.matches("[A-Z0-9]{5}") ? state : "UNKNOWN";
+    }
+
+    /// The phase deadline expired before the operation was first attempted, so it had no effect.
+    /// It has no cause, because the database did not fail.
+    public static final class PhaseDeadlineExpiredException
+            extends IllegalStateException
+    {
+        public PhaseDeadlineExpiredException()
+        {
+            super("Database phase deadline expired before the initial attempt");
+        }
     }
 }

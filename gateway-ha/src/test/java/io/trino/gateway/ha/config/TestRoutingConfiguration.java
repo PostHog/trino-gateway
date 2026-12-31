@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestRoutingConfiguration
@@ -33,6 +34,8 @@ final class TestRoutingConfiguration
         assertThat(routingConfiguration.getAffinityMaxMemoryPressure()).isEqualTo(0.85);
         assertThat(routingConfiguration.getAffinityMemoryPressureExit()).isEqualTo(0.70);
         assertThat(routingConfiguration.getAffinityMemoryOverloadConsecutiveSamples()).isEqualTo(2);
+        assertThat(routingConfiguration.isOauth2RoutingEnabled()).isFalse();
+        assertThat(routingConfiguration.getOauth2RoutingMaxPinWritesPerSecond()).isEqualTo(2000);
     }
 
     @Test
@@ -46,6 +49,16 @@ final class TestRoutingConfiguration
         routing.setAffinityMaxMemoryPressure(0.8);
         routing.setAffinityMemoryOverloadConsecutiveSamples(0);
         assertThatThrownBy(routing::validateAffinity).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testOauth2RoutingMaxPinWritesPerSecondMustBeFiniteAndPositive()
+    {
+        RoutingConfiguration routingConfiguration = new RoutingConfiguration();
+        assertThatIllegalArgumentException().isThrownBy(() -> routingConfiguration.setOauth2RoutingMaxPinWritesPerSecond(0));
+        assertThatIllegalArgumentException().isThrownBy(() -> routingConfiguration.setOauth2RoutingMaxPinWritesPerSecond(-1));
+        assertThatIllegalArgumentException().isThrownBy(() -> routingConfiguration.setOauth2RoutingMaxPinWritesPerSecond(Double.POSITIVE_INFINITY));
+        assertThatIllegalArgumentException().isThrownBy(() -> routingConfiguration.setOauth2RoutingMaxPinWritesPerSecond(Double.NaN));
     }
 
     @Test

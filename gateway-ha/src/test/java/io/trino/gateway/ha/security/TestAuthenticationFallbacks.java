@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.ha.security;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.trino.gateway.ha.HaGatewayLauncher;
 import io.trino.gateway.ha.HaGatewayTestUtils;
 import okhttp3.MediaType;
@@ -26,7 +24,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
 import java.io.IOException;
@@ -36,18 +38,18 @@ import java.util.Base64;
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Verifies that {@code authentication.defaultType} supports an ordered list of
- * authentication methods: the UI is told about every configured method in order,
- * and requests that don't satisfy the first method (oauth) still authenticate
- * successfully via the next one (form/basic) in the chain.
- */
+/// Verifies that `authentication.defaultType` supports an ordered list of
+/// authentication methods: the UI is told about every configured method in order,
+/// and requests that don't satisfy the first method (oauth) still authenticate
+/// successfully via the next one (form/basic) in the chain.
+@Testcontainers
 @TestInstance(Lifecycle.PER_CLASS)
 final class TestAuthenticationFallbacks
 {
     private static final OkHttpClient httpClient = new OkHttpClient();
     private static final ObjectMapper objectMapper = new ObjectMapper();
-    private final PostgreSQLContainer postgresql = createPostgreSqlContainer();
+    @Container
+    private static final PostgreSQLContainer POSTGRESQL = createPostgreSqlContainer();
 
     private final int routerPort = 23001 + (int) (Math.random() * 1000);
 
@@ -55,8 +57,7 @@ final class TestAuthenticationFallbacks
     void setup()
             throws Exception
     {
-        postgresql.start();
-        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(postgresql, routerPort, "auth/oauth-and-form-test-config.yml");
+        File testConfigFile = HaGatewayTestUtils.buildGatewayConfig(POSTGRESQL, routerPort, "auth/oauth-and-form-test-config.yml");
         String[] args = {testConfigFile.getAbsolutePath()};
         HaGatewayLauncher.main(args);
     }
@@ -70,8 +71,8 @@ final class TestAuthenticationFallbacks
             JsonNode data = objectMapper.readTree(response.body().string()).get("data");
             assertThat(data.isArray()).isTrue();
             assertThat(data.size()).isEqualTo(2);
-            assertThat(data.get(0).asText()).isEqualTo("oauth");
-            assertThat(data.get(1).asText()).isEqualTo("form");
+            assertThat(data.get(0).asString()).isEqualTo("oauth");
+            assertThat(data.get(1).asString()).isEqualTo("form");
         }
     }
 
@@ -86,7 +87,7 @@ final class TestAuthenticationFallbacks
             assertThat(response.code()).isEqualTo(200);
             JsonNode roles = objectMapper.readTree(response.body().string()).get("data").get("roles");
             assertThat(roles.isArray()).isTrue();
-            assertThat(roles).extracting(JsonNode::asText).contains("ADMIN", "USER");
+            assertThat(roles).extracting(JsonNode::asString).contains("ADMIN", "USER");
         }
     }
 

@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.RequestAnalyzerConfig;
+import io.trino.gateway.ha.router.OAuth2RoutingUtils;
 import io.trino.gateway.ha.router.PathFilter;
 import io.trino.gateway.ha.router.TrinoRequestUser;
 import io.trino.gateway.ha.security.util.GatewayFilterPriorities;
@@ -35,11 +36,9 @@ import java.io.IOException;
 import static io.trino.gateway.ha.handler.HttpUtils.TRINO_REQUEST_USER;
 import static jakarta.ws.rs.core.MediaType.TEXT_PLAIN_TYPE;
 
-/**
- * A filter which parses and extracts Trino user identity from incoming request headers
- * and stores it in the request context property TRINO_REQUEST_USER
- * for downstream filters and handlers to use.
- */
+/// A filter which parses and extracts Trino user identity from incoming request headers
+/// and stores it in the request context property TRINO_REQUEST_USER
+/// for downstream filters and handlers to use.
 
 @PreMatching
 @Priority(GatewayFilterPriorities.PRE_AUTHENTICATION)
@@ -92,7 +91,10 @@ public class QueryUserInfoParser
             if (pathFilter.requiresBackendAuthentication(path)) {
                 throw unauthorized(e.getMessage());
             }
-            log.debug("Ignoring client certificate mapping failure on exempt path %s: %s", path, e.getMessage());
+            log.debug(
+                    "Ignoring client certificate mapping failure on exempt path %s: %s",
+                    OAuth2RoutingUtils.redactForLog(path, null),
+                    e.getMessage());
             user = trinoRequestUserProvider.getInstance(requestContext, null);
         }
 

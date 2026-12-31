@@ -18,21 +18,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/**
- * Configuration for the required pooled member lifecycle.
- */
+/// Configuration for the required pooled member lifecycle.
 public class PoolLifecycleConfiguration
 {
-    /**
-     * The restriction is absent. Nothing infers a tenant, and a pool cannot enable its admission gate.
-     */
+    /// The restriction is absent. Nothing infers a tenant, and a pool cannot enable its admission gate.
     public static final String TENANT_IDENTITY_NONE = "NONE";
-    /**
-     * The name the coordinator's password authenticator verifies: the Basic credential's user, host
-     * qualified exactly as the coordinator qualifies it. The Gateway never verifies the credential
-     * itself, and never derives a tenant from the name — the tenant comes from the
-     * controller-published principal mapping.
-     */
+    /// The name the coordinator's password authenticator verifies: the Basic credential's user, host
+    /// qualified exactly as the coordinator qualifies it. The Gateway never verifies the credential
+    /// itself, and never derives a tenant from the name — the tenant comes from the
+    /// controller-published principal mapping.
     public static final String TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL = "TRINO_BASIC_PRINCIPAL";
 
     public static final List<String> TENANT_IDENTITY_SOURCES = List.of(TENANT_IDENTITY_NONE, TENANT_IDENTITY_TRINO_BASIC_PRINCIPAL);
@@ -69,19 +63,15 @@ public class PoolLifecycleConfiguration
         this.tenantIdentitySource = tenantIdentitySource;
     }
 
-    /**
-     * True only when a verified tenant identity is actually available to the admission path.
-     */
+    /// True only when a verified tenant identity is actually available to the admission path.
     public boolean hasVerifiedTenantIdentity()
     {
         return !TENANT_IDENTITY_NONE.equals(tenantIdentitySource);
     }
 
-    /**
-     * Domains under which a coordinator qualifies a Basic user with the routed host's leading label.
-     * The restriction must recompute the same string the coordinator authenticates, so these must
-     * equal the coordinator's own configured domains whenever the principal source is enabled.
-     */
+    /// Domains under which a coordinator qualifies a Basic user with the routed host's leading label.
+    /// The restriction must recompute the same string the coordinator authenticates, so these must
+    /// equal the coordinator's own configured domains whenever the principal source is enabled.
     public List<String> getHostQualificationDomains()
     {
         return hostQualificationDomains;
@@ -92,11 +82,9 @@ public class PoolLifecycleConfiguration
         this.hostQualificationDomains = hostQualificationDomains == null ? List.of() : List.copyOf(hostQualificationDomains);
     }
 
-    /**
-     * Host labels under those domains that name something operational rather than a tenant. These must
-     * equal the coordinator's own exclusions, so a request to an operational host qualifies the same
-     * way on both sides.
-     */
+    /// Host labels under those domains that name something operational rather than a tenant. These must
+    /// equal the coordinator's own exclusions, so a request to an operational host qualifies the same
+    /// way on both sides.
     public List<String> getExcludedHostLabels()
     {
         return excludedHostLabels;
@@ -107,12 +95,10 @@ public class PoolLifecycleConfiguration
         this.excludedHostLabels = excludedHostLabels == null ? List.of() : List.copyOf(excludedHostLabels);
     }
 
-    /**
-     * Domains of the canary lane. A request whose Host is exactly one DNS label under one of them is a
-     * canary request, and runs on the pool's canary build when the pool has one. The label only marks
-     * the request: a pool is still chosen by an exact {@code hostnameToPool} entry, so those entries are
-     * the allowlist, and {@code hostnameSuffixToPool} must not cover a canary domain.
-     */
+    /// Domains of the canary lane. A request whose Host is exactly one DNS label under one of them is a
+    /// canary request, and runs on the pool's canary build when the pool has one. The label only marks
+    /// the request: a pool is still chosen by an exact {@code hostnameToPool} entry, so those entries are
+    /// the allowlist, and {@code hostnameSuffixToPool} must not cover a canary domain.
     public List<String> getCanaryHostDomains()
     {
         return canaryHostDomains;
@@ -153,15 +139,13 @@ public class PoolLifecycleConfiguration
         this.operationRetentionDays = operationRetentionDays;
     }
 
-    /**
-     * Whether a <em>pooled</em> member's identity probe asserts {@code X-Forwarded-Proto: https}.
-     * <p>
-     * A pooled member is reached over internal plain HTTP while TLS terminates at the Gateway, so a
-     * coordinator that processes forwarded headers needs to be told the original protocol. Disabled by
-     * default, and it applies only to probes of pooled members: probing of legacy backends is
-     * byte-for-byte unchanged whether or not this is set. It relaxes nothing on the coordinator and
-     * never substitutes for authentication.
-     */
+    /// Whether a <em>pooled</em> member's identity probe asserts {@code X-Forwarded-Proto: https}.
+    /// <p>
+    /// A pooled member is reached over internal plain HTTP while TLS terminates at the Gateway, so a
+    /// coordinator that processes forwarded headers needs to be told the original protocol. Disabled by
+    /// default, and it applies only to probes of pooled members: probing of legacy backends is
+    /// byte-for-byte unchanged whether or not this is set. It relaxes nothing on the coordinator and
+    /// never substitutes for authentication.
     public boolean isForwardedProtoHttps()
     {
         return forwardedProtoHttps;
@@ -172,10 +156,8 @@ public class PoolLifecycleConfiguration
         this.forwardedProtoHttps = forwardedProtoHttps;
     }
 
-    /**
-     * A suffix mapping for a canary domain would send every host under it to the pool, so any client
-     * could reach the canary build by naming such a host. Only exact host entries are an allowlist.
-     */
+    /// A suffix mapping for a canary domain would send every host under it to the pool, so any client
+    /// could reach the canary build by naming such a host. Only exact host entries are an allowlist.
     public void validateHostnameSuffixes(Collection<String> hostnameSuffixes)
     {
         if (!enabled) {

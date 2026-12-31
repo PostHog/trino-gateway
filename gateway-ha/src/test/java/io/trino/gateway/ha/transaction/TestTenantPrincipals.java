@@ -33,11 +33,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/**
- * The restriction's lookup key must be a name the coordinator could actually authenticate. These
- * assertions pin the parsing and qualification rules; which tenant a name belongs to is not decided
- * here at all, it comes from the controller-published mapping.
- */
+/// The restriction's lookup key must be a name the coordinator could actually authenticate. These
+/// assertions pin the parsing and qualification rules; which tenant a name belongs to is not decided
+/// here at all, it comes from the controller-published mapping.
 class TestTenantPrincipals
 {
     private static final String DOMAIN = "dw.example.test";

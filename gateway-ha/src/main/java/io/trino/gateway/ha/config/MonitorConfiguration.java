@@ -27,11 +27,15 @@ public class MonitorConfiguration
 
     private int retries;
 
+    private int threadPoolSize = 20;
+
     private Duration queryTimeout = new Duration(10, SECONDS);
 
     private Duration clusterMetricsRegistryRefreshPeriod = new Duration(30, SECONDS);
 
     private boolean explicitPrepare;
+
+    private boolean checkInactiveBackends;
 
     private String metricsEndpoint = "/metrics";
 
@@ -62,8 +66,10 @@ public class MonitorConfiguration
 
     private Duration loadQueryTimeout = new Duration(5, SECONDS);
 
-    // Require 1 node for health by default. This configuration only applies to the ClusterStatsMetricsMonitor
-    private Map<String, Float> metricMinimumValues = ImmutableMap.of("trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount", 1f);
+    // Require 1 node for health by default. This configuration only applies to the ClusterStatsMetricsMonitor.
+    // Trino 477 renamed this metric from trino_metadata_name_DiscoveryNodeManager_ActiveNodeCount, and the
+    // monitor accepts either name, so the default also works for clusters running Trino 476 or earlier.
+    private Map<String, Float> metricMinimumValues = ImmutableMap.of("trino_node_name_CoordinatorNodeManager_ActiveNodeCount", 1f);
 
     private Map<String, Float> metricMaximumValues = ImmutableMap.of();
 
@@ -89,6 +95,18 @@ public class MonitorConfiguration
         this.retries = retries;
     }
 
+    /// The number of monitor threads that run the health checks of the backends in each cycle.
+    /// Set it to at least the number of backends, so that every check can start before the `taskDelay` ends.
+    public int getThreadPoolSize()
+    {
+        return threadPoolSize;
+    }
+
+    public void setThreadPoolSize(int threadPoolSize)
+    {
+        this.threadPoolSize = threadPoolSize;
+    }
+
     public Duration getQueryTimeout()
     {
         return queryTimeout;
@@ -107,6 +125,16 @@ public class MonitorConfiguration
     public void setExplicitPrepare(boolean explicitPrepare)
     {
         this.explicitPrepare = explicitPrepare;
+    }
+
+    public boolean isCheckInactiveBackends()
+    {
+        return checkInactiveBackends;
+    }
+
+    public void setCheckInactiveBackends(boolean checkInactiveBackends)
+    {
+        this.checkInactiveBackends = checkInactiveBackends;
     }
 
     public String getMetricsEndpoint()

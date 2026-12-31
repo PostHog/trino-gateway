@@ -26,12 +26,10 @@ import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
 
-/**
- * Removes irreversibly retired and proven-lost pool members from monitoring selection and drops
- * their cached health and state entries, so historical registrations cannot make polling grow
- * forever. Transaction, query and admission tombstones stay in the database under their own
- * retention policy — only the in-memory monitoring cost is released.
- */
+/// Removes irreversibly retired and proven-lost pool members from monitoring selection and drops
+/// their cached health and state entries, so historical registrations cannot make polling grow
+/// forever. Transaction, query and admission tombstones stay in the database under their own
+/// retention policy — only the in-memory monitoring cost is released.
 @Singleton
 public class PoolMonitoringScope
 {
@@ -49,10 +47,15 @@ public class PoolMonitoringScope
         this.backendStateManager = requireNonNull(backendStateManager, "backendStateManager is null");
     }
 
-    /**
-     * Returns the backends that should still be polled, releasing cached entries for the rest.
-     * With the pooled lifecycle disabled the input list is returned unchanged.
-     */
+    /// Pool members are registered with the legacy active flag off and it is never turned on, so with
+    /// the pooled lifecycle enabled that flag says nothing about whether a backend is in use.
+    public boolean checksInactiveBackends()
+    {
+        return pools.isEnabled();
+    }
+
+    /// Returns the backends that should still be polled, releasing cached entries for the rest.
+    /// With the pooled lifecycle disabled the input list is returned unchanged.
     public List<ProxyBackendConfiguration> monitored(List<ProxyBackendConfiguration> backends)
     {
         Set<String> retired = pools.unmonitoredBackendNames();

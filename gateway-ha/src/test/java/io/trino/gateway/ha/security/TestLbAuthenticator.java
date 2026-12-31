@@ -27,8 +27,6 @@ import io.trino.gateway.ha.domain.Result;
 import io.trino.gateway.ha.domain.request.RestLoginRequest;
 import io.trino.gateway.ha.security.util.AuthenticationException;
 import io.trino.gateway.ha.security.util.BasicCredentials;
-import jakarta.ws.rs.core.NewCookie;
-import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
@@ -42,8 +40,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
-import static io.trino.gateway.ha.security.SessionCookie.OAUTH_ID_TOKEN;
-import static io.trino.gateway.ha.security.SessionCookie.logOut;
 import static java.util.Collections.unmodifiableMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -251,16 +247,6 @@ final class TestLbAuthenticator
     }
 
     @Test
-    void testLogout()
-            throws Exception
-    {
-        Response response = logOut();
-        NewCookie cookie = response.getCookies().get(OAUTH_ID_TOKEN);
-        log.info("value %s", cookie.getValue());
-        assertThat(cookie.getValue()).isEqualTo("logout");
-    }
-
-    @Test
     void testLoginForm()
             throws Exception
     {
@@ -349,6 +335,9 @@ final class TestLbAuthenticator
         // Token minted 2h ago with 1h TTL is now expired and must be rejected.
         assertThat(pastIssuer.getClaimsFromIdToken(token)).isEmpty();
 
+        // The deprecated key keeps accepting values below the sessionTimeout minimum
+        formAuthConfig.setTokenExpiration(Duration.valueOf("30s"));
+        assertThat(formAuthConfig.getSessionTimeout()).isEqualTo(Duration.valueOf("30s"));
         assertThatThrownBy(() -> formAuthConfig.setTokenExpiration(Duration.valueOf("0s")))
                 .isInstanceOf(IllegalArgumentException.class);
     }

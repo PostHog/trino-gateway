@@ -50,10 +50,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-/**
- * Ledger retention against the real migrations, including the concurrently built indexes. Two
- * store instances on separate connection pools stand in for two Gateway replicas.
- */
+/// Ledger retention against the real migrations, including the concurrently built indexes. Two
+/// store instances on separate connection pools stand in for two Gateway replicas.
 @TestInstance(PER_CLASS)
 @Execution(SAME_THREAD)
 @Isolated
@@ -83,12 +81,12 @@ class TestLedgerRetention
         schemaCreated = true;
         String schemaUrl = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
         database = Jdbi.create(schemaUrl, container.getUsername(), container.getPassword());
-        for (String version : new String[] {"V7__transaction_awareness.sql", "V8__backend_incarnation_history.sql", "V9__query_capabilities.sql", "V10__drain_obligation_indexes.sql", "V11__cell_rollout_operations.sql", "V12__pool_member_lifecycle.sql", "V13__pool_tenant_principals.sql", "V17__pool_canary_lead.sql", "V18__affinity_tenant_admissions.sql"}) {
+        for (String version : new String[] {"V9__transaction_awareness.sql", "V10__backend_incarnation_history.sql", "V11__query_capabilities.sql", "V12__drain_obligation_indexes.sql", "V13__cell_rollout_operations.sql", "V14__pool_member_lifecycle.sql", "V15__pool_tenant_principals.sql", "V19__pool_canary_lead.sql", "V20__affinity_tenant_admissions.sql"}) {
             String sql = resource(version);
             database.useHandle(handle -> handle.createScript(sql).execute());
         }
         // Concurrent index builds cannot run inside a transaction block, so run them one statement at a time.
-        for (String version : new String[] {"V14__drain_reconciliation_index.sql", "V16__ledger_retention_indexes.sql"}) {
+        for (String version : new String[] {"V16__drain_reconciliation_index.sql", "V18__ledger_retention_indexes.sql"}) {
             for (String statement : resource(version).replaceAll("(?m)^--.*$", "").split(";")) {
                 if (!statement.isBlank()) {
                     database.useHandle(handle -> handle.execute(statement));

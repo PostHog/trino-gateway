@@ -3,8 +3,8 @@
 The `publish-ecr` job of the `ci` workflow publishes a multi-architecture
 image of `PostHog/trino-gateway` to the `trino-gateway` repository in the
 internal Amazon ECR registry. It runs only for a push to `main` (or a manual
-run of the workflow from `main`) and only after the `maven-build` and
-`transaction-tests` jobs of the same run passed. It does not publish to
+run of the workflow from `main`) and only after the `maven-build`,
+`webapp-tests`, and `transaction-tests` jobs of the same run passed. It does not publish to
 Docker Hub, GHCR, or any other registry.
 
 The job packages the `gateway-ha` jar that `maven-build` compiled and tested

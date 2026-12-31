@@ -73,11 +73,9 @@ public final class TransactionStore
         this.jdbi = new GatewayDatabase(requireNonNull(jdbi, "jdbi is null"), GatewayDatabase.Operation.TRANSACTION_STORE);
     }
 
-    /**
-     * @param poolId set when this backend is a pooled member. It records which transport a probe of
-     *         this backend must describe, so a pooled member reached over internal HTTP is probed
-     *         differently from a legacy backend without an extra read to find that out.
-     */
+    /// @param poolId set when this backend is a pooled member. It records which transport a probe of
+    ///         this backend must describe, so a pooled member reached over internal HTTP is probed
+    ///         differently from a legacy backend without an extra read to find that out.
     public record BackendRef(String name, UUID incarnation, String url, String externalUrl, String routingGroup, @Nullable String nodeId, @Nullable String coordinatorId, @Nullable String poolId)
     {
         public BackendRef(String name, UUID incarnation, String url, String externalUrl, String routingGroup, @Nullable String nodeId, @Nullable String coordinatorId)
@@ -145,11 +143,9 @@ public final class TransactionStore
         return jdbi.withHandle(handle -> findTransaction(handle, transactionId));
     }
 
-    /**
-     * The one principal a request will be authenticated as, resolved to its tenant through the
-     * controller-published mapping in the same transaction as the admission itself. No principal, or a
-     * principal the mapping does not name, is refused: the restriction fails closed.
-     */
+    /// The one principal a request will be authenticated as, resolved to its tenant through the
+    /// controller-published mapping in the same transaction as the admission itself. No principal, or a
+    /// principal the mapping does not name, is refused: the restriction fails closed.
     public record TenantGate(@Nullable String principal, boolean verifyAffinityTenant, @Nullable String affinityTenant)
     {
         public TenantGate(@Nullable String principal)
@@ -168,10 +164,8 @@ public final class TransactionStore
         return admitPooledMember(poolId, backendName, ownerHash, gate, null);
     }
 
-    /**
-     * Admits new work to a member from an advisory snapshot. The pool's share lock serializes
-     * admission with eligibility changes. Affinity also checks the incarnation used in ranking.
-     */
+    /// Admits new work to a member from an advisory snapshot. The pool's share lock serializes
+    /// admission with eligibility changes. Affinity also checks the incarnation used in ranking.
     Admission admitPooledMember(String poolId, String backendName, String ownerHash, @Nullable TenantGate gate, @Nullable UUID expectedIncarnation)
     {
         return jdbi.inReadCommittedTransaction(handle -> {
@@ -314,18 +308,16 @@ public final class TransactionStore
         });
     }
 
-    /**
-     * Records that a request's outcome is unknown, which keeps its admission blocking drain. A
-     * request that failed without any backend response may instead settle as superseded: its query
-     * is terminal and a sibling admission of that query recorded the terminal observation. That
-     * happens when a client polls one query over concurrent requests and drops the rest once one
-     * delivers the final result. Responses are forwarded only after they are recorded, so the client
-     * never saw anything the failed request carried, and the terminal query has nothing left to run.
-     *
-     * @param supersedable true only when no backend response was forwarded or recorded. Otherwise the
-     *         admission is marked so that neither this call nor the sweep ever settles it.
-     * @return true when this call settled the admission as superseded
-     */
+    /// Records that a request's outcome is unknown, which keeps its admission blocking drain. A
+    /// request that failed without any backend response may instead settle as superseded: its query
+    /// is terminal and a sibling admission of that query recorded the terminal observation. That
+    /// happens when a client polls one query over concurrent requests and drops the rest once one
+    /// delivers the final result. Responses are forwarded only after they are recorded, so the client
+    /// never saw anything the failed request carried, and the terminal query has nothing left to run.
+    ///
+    /// @param supersedable true only when no backend response was forwarded or recorded. Otherwise the
+    ///         admission is marked so that neither this call nor the sweep ever settles it.
+    /// @return true when this call settled the admission as superseded
     public boolean markUncertain(UUID admissionId, boolean supersedable)
     {
         return jdbi.withOperation(GatewayDatabase.Operation.MARK_UNCERTAIN).inIdempotentTransaction(handle -> {
@@ -341,13 +333,11 @@ public final class TransactionStore
         });
     }
 
-    /**
-     * Settles uncertain admissions that meet the superseded proof, typically because they failed
-     * before a sibling recorded their query's terminal result. Only proven
-     * discharged obligations settle; every other uncertain admission keeps blocking drain.
-     *
-     * @return the admissions this call settled, and the first failure that did not stop it
-     */
+    /// Settles uncertain admissions that meet the superseded proof, typically because they failed
+    /// before a sibling recorded their query's terminal result. Only proven
+    /// discharged obligations settle; every other uncertain admission keeps blocking drain.
+    ///
+    /// @return the admissions this call settled, and the first failure that did not stop it
     public SupersededSweep settleSupersededAdmissions(int limit)
     {
         List<UUID> candidates = jdbi.withOperation(GatewayDatabase.Operation.SETTLE_SUPERSEDED).withHandle(handle -> handle.createQuery(
@@ -375,10 +365,8 @@ public final class TransactionStore
         return new SupersededSweep(settled, candidates.size(), Optional.ofNullable(firstFailure));
     }
 
-    /**
-     * @param candidates the number of candidates read, which bounds settled plus failed ones
-     * @param failure the first per-candidate failure, with later ones suppressed into it
-     */
+    /// @param candidates the number of candidates read, which bounds settled plus failed ones
+    /// @param failure the first per-candidate failure, with later ones suppressed into it
     public record SupersededSweep(List<Admission> settled, int candidates, Optional<RuntimeException> failure) {}
 
     // The admission row is locked by the caller. Terminal state and completed admissions are monotonic, so the proof cannot be revoked.
@@ -391,10 +379,8 @@ public final class TransactionStore
                 .bind("id", admissionId).bind("terminal", TERMINAL_OBSERVATION).execute() > 0;
     }
 
-    /**
-     * Position of a retention scan in its index order. A run starts from {@link #START} and passes
-     * each batch's cursor to the next, so rows a batch left alone are not selected again in that run.
-     */
+    /// Position of a retention scan in its index order. A run starts from {@link #START} and passes
+    /// each batch's cursor to the next, so rows a batch left alone are not selected again in that run.
     public record RetentionCursor(String timestamp, String id)
     {
         public static final RetentionCursor START = new RetentionCursor("-infinity", "");
@@ -406,10 +392,8 @@ public final class TransactionStore
         }
     }
 
-    /**
-     * One retention batch. {@code scanned} counts the index entries the batch examined, eligible or
-     * not, so {@code scanned < limit} means the run reached the end of the expired range.
-     */
+    /// One retention batch. {@code scanned} counts the index entries the batch examined, eligible or
+    /// not, so {@code scanned < limit} means the run reached the end of the expired range.
     public record RetentionBatch(int scanned, int queries, int admissions, int capabilities, int bindings, RetentionCursor cursor)
     {
         public long rows()
@@ -426,18 +410,16 @@ public final class TransactionStore
             AND (q.transaction_id IS NULL OR EXISTS (SELECT 1 FROM transaction_binding t WHERE t.transaction_id = q.transaction_id AND t.state = 'CLOSED'))
             """;
 
-    /**
-     * Deletes settled query history from one bounded window of the expiry index: terminal queries
-     * whose retry window ended at least {@code retentionDays} ago, whose admissions are all COMPLETE
-     * and whose transaction, if any, is CLOSED, together with their admissions, capabilities and
-     * finally unreferenced CLOSED transaction bindings. Nothing this deletes is counted by drain
-     * status, read by the superseded proof, or reachable by a continuation inside its retry window.
-     * <p>
-     * Ineligible rows in the window, such as queries pinned by an uncertain admission or an open
-     * transaction, only advance the cursor, so they cannot starve the rows behind them. Identity locks
-     * are tried before any row lock and rows are locked with SKIP LOCKED, so concurrent replicas
-     * partition the backlog and the batch never queues behind a request that already holds a query.
-     */
+    /// Deletes settled query history from one bounded window of the expiry index: terminal queries
+    /// whose retry window ended at least {@code retentionDays} ago, whose admissions are all COMPLETE
+    /// and whose transaction, if any, is CLOSED, together with their admissions, capabilities and
+    /// finally unreferenced CLOSED transaction bindings. Nothing this deletes is counted by drain
+    /// status, read by the superseded proof, or reachable by a continuation inside its retry window.
+    /// <p>
+    /// Ineligible rows in the window, such as queries pinned by an uncertain admission or an open
+    /// transaction, only advance the cursor, so they cannot starve the rows behind them. Identity locks
+    /// are tried before any row lock and rows are locked with SKIP LOCKED, so concurrent replicas
+    /// partition the backlog and the batch never queues behind a request that already holds a query.
     public RetentionBatch purgeSettledQueries(int retentionDays, int limit, RetentionCursor after)
     {
         checkRetention(retentionDays, limit);
@@ -500,11 +482,9 @@ public final class TransactionStore
         });
     }
 
-    /**
-     * Deletes rejected admissions created at least {@code retentionDays} ago from one bounded window.
-     * A rejection is COMPLETE without a query, so it is neither an obligation nor superseded-proof
-     * evidence. A CLOSED transaction binding it was the last reference to goes with it.
-     */
+    /// Deletes rejected admissions created at least {@code retentionDays} ago from one bounded window.
+    /// A rejection is COMPLETE without a query, so it is neither an obligation nor superseded-proof
+    /// evidence. A CLOSED transaction binding it was the last reference to goes with it.
     public RetentionBatch purgeRejectedAdmissions(int retentionDays, int limit, RetentionCursor after)
     {
         checkRetention(retentionDays, limit);
@@ -797,24 +777,20 @@ public final class TransactionStore
         return handle.createQuery("SELECT state FROM transaction_backend WHERE incarnation = :id").bind("id", backend.incarnation()).mapTo(String.class).one();
     }
 
-    /**
-     * Continuations and statements inside an already bound transaction survive a drain, but not a
-     * seal, an irreversible retirement claim, or a proven process loss.
-     */
+    /// Continuations and statements inside an already bound transaction survive a drain, but not a
+    /// seal, an irreversible retirement claim, or a proven process loss.
     private static void checkNotSealed(Handle handle, BackendRef backend)
     {
         check(!List.of("SEALED", "RETIRING", "RETIRED", "LOST").contains(backendState(handle, backend)), ErrorCode.SEALED, "Backend is sealed");
     }
 
-    /**
-     * Deny-only admission restriction. It never grants access: the coordinator still verifies the
-     * credential and its authorization policy still refuses impersonation. It refuses to dispatch
-     * new statements (both independent statements and statements inside an open transaction) whose
-     * claimed tenant is not admitted, and fails closed when the claim names no admitted tenant at all.
-     * <p>
-     * Query result continuations are not restricted here, so work that was already dispatched stays
-     * pinned and observable.
-     */
+    /// Deny-only admission restriction. It never grants access: the coordinator still verifies the
+    /// credential and its authorization policy still refuses impersonation. It refuses to dispatch
+    /// new statements (both independent statements and statements inside an open transaction) whose
+    /// claimed tenant is not admitted, and fails closed when the claim names no admitted tenant at all.
+    /// <p>
+    /// Query result continuations are not restricted here, so work that was already dispatched stays
+    /// pinned and observable.
     private static void checkTenantAdmitted(Handle handle, String poolId, @Nullable TenantGate gate)
     {
         boolean enabled = handle.createQuery("SELECT tenant_admission_enabled FROM pool WHERE pool_id = :pool")
@@ -861,10 +837,8 @@ public final class TransactionStore
                 .list();
     }
 
-    /**
-     * One read snapshot covers work transitioning from an admission to a query or transaction.
-     * The original submission supplies the tenant even when another replica handles the work.
-     */
+    /// One read snapshot covers work transitioning from an admission to a query or transaction.
+    /// The original submission supplies the tenant even when another replica handles the work.
     Map<String, Long> activeAffinityClusters(int limit)
     {
         return jdbi.withHandle(handle -> handle.createQuery(

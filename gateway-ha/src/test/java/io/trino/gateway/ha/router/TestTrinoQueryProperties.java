@@ -14,10 +14,12 @@
 package io.trino.gateway.ha.router;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.reflect.ClassPath;
 import io.airlift.json.JsonCodec;
 import io.trino.gateway.ha.handler.QueryTextRedaction;
+import io.trino.sql.SqlFormatter;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.Call;
 import io.trino.sql.tree.DropFunction;
@@ -39,6 +41,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Modifier;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -50,8 +53,15 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static io.trino.gateway.ha.router.TrinoQueryProperties.TRINO_CATALOG_HEADER_NAME;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.TRINO_PREPARED_STATEMENT_HEADER_NAME;
 import static io.trino.gateway.ha.router.TrinoQueryProperties.TRINO_SCHEMA_HEADER_NAME;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.UNQUALIFIED_CATALOG;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.UNQUALIFIED_FUNCTION;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.UNQUALIFIED_PROCEDURE;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.UNQUALIFIED_SCHEMA;
+import static io.trino.gateway.ha.router.TrinoQueryProperties.UNQUALIFIED_TABLE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -72,7 +82,9 @@ final class TestTrinoQueryProperties
                 ImmutableSet.of("s"),
                 ImmutableSet.of("c.s"),
                 true,
-                Optional.empty());
+                Optional.empty(),
+                ImmutableMap.of(UNQUALIFIED_TABLE, ImmutableSet.of("t2", "s.t3")),
+                Optional.of("SELECT c1 FROM c.s.t1 WHERE c2 = 'x'"));
 
         String trinoQueryPropertiesJson = codec.toJson(trinoQueryProperties);
         TrinoQueryProperties deserializedTrinoQueryProperties = codec.fromJson(trinoQueryPropertiesJson);
@@ -89,6 +101,8 @@ final class TestTrinoQueryProperties
         assertThat(deserializedTrinoQueryProperties.isNewQuerySubmission()).isEqualTo(trinoQueryProperties.isNewQuerySubmission());
         assertThat(deserializedTrinoQueryProperties.isQueryParsingSuccessful()).isEqualTo(trinoQueryProperties.isQueryParsingSuccessful());
         assertThat(deserializedTrinoQueryProperties.getErrorMessage()).isEqualTo(trinoQueryProperties.getErrorMessage());
+        assertThat(deserializedTrinoQueryProperties.getUnqualifiedNames()).isEqualTo(trinoQueryProperties.getUnqualifiedNames());
+        assertThat(deserializedTrinoQueryProperties.getBoundBody()).isEqualTo(trinoQueryProperties.getBoundBody());
     }
 
     @Test
@@ -106,6 +120,8 @@ final class TestTrinoQueryProperties
                 ImmutableSet.of(),
                 ImmutableSet.of(),
                 true,
+                Optional.empty(),
+                ImmutableMap.of(),
                 Optional.empty());
 
         String trinoQueryPropertiesJson = codec.toJson(trinoQueryProperties);
@@ -123,6 +139,8 @@ final class TestTrinoQueryProperties
         assertThat(deserializedTrinoQueryProperties.isNewQuerySubmission()).isEqualTo(trinoQueryProperties.isNewQuerySubmission());
         assertThat(deserializedTrinoQueryProperties.isQueryParsingSuccessful()).isEqualTo(trinoQueryProperties.isQueryParsingSuccessful());
         assertThat(deserializedTrinoQueryProperties.getErrorMessage()).isEqualTo(trinoQueryProperties.getErrorMessage());
+        assertThat(deserializedTrinoQueryProperties.getUnqualifiedNames()).isEqualTo(trinoQueryProperties.getUnqualifiedNames());
+        assertThat(deserializedTrinoQueryProperties.getBoundBody()).isEqualTo(trinoQueryProperties.getBoundBody());
     }
 
     @Test
@@ -254,10 +272,12 @@ final class TestTrinoQueryProperties
 
         TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
 
-        // The exception is caught and stored in errorMessage, not re-thrown
-        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
-        assertThat(trinoQueryProperties.getErrorMessage()).isPresent();
-        assertThat(trinoQueryProperties.getErrorMessage().get()).contains("Name not fully qualified");
+        // Trino may still resolve the schema from its server defaults, so the gateway reports the name instead of failing
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getErrorMessage()).isEmpty();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getSchemas()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_SCHEMA, ImmutableSet.of("myschema")));
     }
 
     @Test
@@ -594,6 +614,7 @@ final class TestTrinoQueryProperties
             .add("DROP VIEW c.s.t")                                         // DropView
             .add("ALTER BRANCH fb IN TABLE c.s.t FAST FORWARD TO tb")       // FastForwardBranch
             .add("INSERT INTO c.s.t VALUES (1)")                            // Insert
+            .add("ALTER MATERIALIZED VIEW c.s.t EXECUTE optimize")          // MaterializedViewExecute
             .add("REFRESH MATERIALIZED VIEW c.s.t")                         // RefreshMaterializedView
             .add("ALTER VIEW c.s.t REFRESH")                                // RefreshView
             .add("ALTER TABLE c.s.t RENAME COLUMN a TO b")                  // RenameColumn
@@ -717,10 +738,615 @@ final class TestTrinoQueryProperties
         assertThat(properties.getTables()).containsExactly(QualifiedName.of("dc", "ds", "a"));
     }
 
+    @Test
+    void testNestingDepth()
+    {
+        int limit = TrinoQueryProperties.MAX_NESTING_DEPTH;
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(nestedParentheses(limit), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(nestedParentheses(limit + 1), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "ARRAY[".repeat(limit + 1) + "1" + "]".repeat(limit + 1), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "CASE WHEN true THEN ".repeat(limit + 1) + "1" + " END".repeat(limit + 1), limit)).isTrue();
+        // Sequential parentheses do not nest
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "(1) + ".repeat(limit * 2) + "1", limit)).isFalse();
+        // Parentheses in string literals, quoted identifiers, and comments are not counted
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT '%s' AS \"%s\" /* %s */".formatted("(".repeat(limit + 1), "(".repeat(limit + 1), "(".repeat(limit + 1)), limit)).isFalse();
+        // Closing tokens without an opening token do not lower the depth
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + ")".repeat(limit) + nestedParentheses(limit + 1), limit)).isTrue();
+    }
+
+    @Test
+    void testNestingDepthOfRoutines()
+    {
+        int limit = TrinoQueryProperties.MAX_NESTING_DEPTH;
+        String function = "CREATE FUNCTION f(x bigint) RETURNS bigint BEGIN %s RETURN x; END";
+        // Nested blocks of all kinds are counted
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("BEGIN ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF x > 0 THEN ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF (x > 0) THEN ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("WHILE x > 0 DO ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("LOOP ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("REPEAT ".repeat(limit + 1)), limit)).isTrue();
+        // END IF closes only an IF block, so a block inside each BEGIN does not hide the nesting of the BEGIN blocks
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("BEGIN IF x > 0 THEN SET x = 1; END IF; ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("BEGIN IF (x > 0) THEN SET x = 1; END IF; ".repeat(limit + 1)), limit)).isTrue();
+        // Sequential blocks do not nest, and END CASE does not open a CASE
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("CASE x WHEN 1 THEN SET x = 2; END CASE; ".repeat(limit * 2)), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF x > 0 THEN SET x = 1; END IF; ".repeat(limit * 2)), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF (x > 0) THEN SET x = 1; END IF; ".repeat(limit * 2)), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("WHILE x > 0 DO SET x = x - 1; END WHILE; ".repeat(limit * 2)), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("REPEAT SET x = x - 1; UNTIL x = 0 END REPEAT; ".repeat(limit * 2)), limit)).isFalse();
+        // The if and repeat functions open no block
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "if(a > 0, 1, 2) + ".repeat(limit * 2) + "1", limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "cardinality(repeat(a, 2)) + ".repeat(limit * 2) + "1", limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT CASE WHEN if(a > 0, true, false) THEN 1 END + ".repeat(limit * 2) + "1", limit)).isFalse();
+        // Nested if functions count once for each level
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "if(a, ".repeat(limit) + "1" + ", 2)".repeat(limit), limit)).isFalse();
+        // Outside of a routine, the keywords of routine blocks are column names and open no block
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT * FROM t WHERE " + "begin = 1 OR if = 1 OR loop = 1 OR repeat = 1 OR while = 1 OR ".repeat(limit * 2) + "true", limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "CASE WHEN begin > 0 THEN 1 END + ".repeat(limit * 2) + "1", limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT " + "CASE WHEN begin > 0 THEN ".repeat(limit + 1) + "1" + " END".repeat(limit + 1), limit)).isTrue();
+        // A column named function does not start a routine
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("SELECT function FROM t WHERE " + "begin = 1 OR ".repeat(limit + 1) + "true", limit)).isFalse();
+        // Routines start with CREATE FUNCTION, CREATE OR REPLACE FUNCTION, and WITH FUNCTION
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("CREATE OR REPLACE FUNCTION f(x bigint) RETURNS bigint BEGIN %s RETURN x; END".formatted("BEGIN ".repeat(limit + 1)), limit)).isTrue();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("WITH FUNCTION f(x bigint) RETURNS bigint BEGIN %s RETURN x; END SELECT f(1)".formatted("BEGIN ".repeat(limit + 1)), limit)).isTrue();
+    }
+
+    @Test
+    void testNestingDepthOfRoutinesLimitations()
+    {
+        int limit = TrinoQueryProperties.MAX_NESTING_DEPTH;
+        // After WITH FUNCTION, the keywords of routine blocks are counted in the query as well
+        assertThat(TrinoQueryProperties.nestingDepthExceeds("WITH FUNCTION g() RETURNS int RETURN 1 SELECT g() FROM t WHERE " + "begin = 1 OR ".repeat(limit + 1) + "true", limit)).isTrue();
+        // An IF block is not counted when a parenthesis encloses only part of its condition
+        String function = "CREATE FUNCTION f(x bigint) RETURNS bigint BEGIN %s RETURN x; END";
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF (x) > 0 THEN ".repeat(limit + 1)), limit)).isFalse();
+        assertThat(TrinoQueryProperties.nestingDepthExceeds(function.formatted("IF (x > 0) AND x < 9 THEN ".repeat(limit + 1)), limit)).isFalse();
+    }
+
+    @Test
+    void testNestingDepthExceeded()
+            throws IOException
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest(nestedParentheses(TrinoQueryProperties.MAX_NESTING_DEPTH + 1));
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
+        assertThat(trinoQueryProperties.getQueryType()).isEmpty();
+    }
+
+    @Test
+    void testNestingDepthExceededInExecuteImmediate()
+            throws IOException
+    {
+        String statement = nestedParentheses(TrinoQueryProperties.MAX_NESTING_DEPTH + 1).replace("'", "''");
+        ContainerRequestContext mockRequest = prepareMockRequest("EXECUTE IMMEDIATE '%s'".formatted(statement));
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
+        assertThat(trinoQueryProperties.getQueryType()).isEmpty();
+    }
+
+    private static String nestedParentheses(int depth)
+    {
+        return "SELECT " + "(".repeat(depth) + "1" + ")".repeat(depth);
+    }
+
     private static boolean hasQualifiedNameGetter(Class<?> clazz)
     {
         return Arrays.stream(clazz.getMethods())
                 .anyMatch(method -> method.getParameterCount() == 0 && method.getReturnType().equals(QualifiedName.class));
+    }
+
+    @Test
+    void testUnqualifiedTableDoesNotFailParsing()
+    {
+        // Only the catalog is sent, so a one part name cannot be qualified.
+        // Trino may still resolve it from its server defaults, so the gateway reports the name instead of failing.
+        String query = "WITH w AS (SELECT * FROM c.s.t1) SELECT * FROM w a JOIN orders b ON a.id = b.id";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("other");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getErrorMessage()).isEmpty();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("c", "s", "t1"));
+        assertThat(trinoQueryProperties.getCatalogs()).containsExactly("c");
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("orders")));
+    }
+
+    @Test
+    void testTwoPartNameWithoutCatalogIsUnqualified()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM db.t");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("db.t")));
+    }
+
+    @Test
+    void testQualifiedNamesLeaveNoUnqualifiedNames()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM c.s.t1 JOIN t2 ON t1.id = t2.id");
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("c");
+        when(mockRequest.getHeaderString(TRINO_SCHEMA_HEADER_NAME)).thenReturn("s");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.getTables()).containsExactlyInAnyOrder(QualifiedName.of("c", "s", "t1"), QualifiedName.of("c", "s", "t2"));
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testRenameTableWithUnqualifiedSource()
+    {
+        // The target is qualified from the source, so neither can be qualified.
+        ContainerRequestContext mockRequest = prepareMockRequest("ALTER TABLE t RENAME TO t2");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("t", "t2")));
+    }
+
+    @Test
+    void testSyntaxErrorStillFailsParsing()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELEC * FROM t");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testCatalogOnlyQualifiesTwoPartNames()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM db.t1 JOIN t2 ON t1.id = t2.id");
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("c");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("c", "db", "t1"));
+        assertThat(trinoQueryProperties.getCatalogs()).containsExactly("c");
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("t2")));
+    }
+
+    @Test
+    void testSchemaOnlyLeavesNamesUnqualified()
+    {
+        // A schema without a catalog qualifies nothing, as in Trino
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM t");
+        when(mockRequest.getHeaderString(TRINO_SCHEMA_HEADER_NAME)).thenReturn("s");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("t")));
+    }
+
+    @Test
+    void testUnqualifiedInsertTargetAndTableFunction()
+    {
+        // Statement targets go through the same qualification as other table references
+        String query = "INSERT INTO t SELECT * FROM TABLE(exclude_columns(input => TABLE(c.s.u), columns => DESCRIPTOR(a)))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("c", "s", "u"));
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("t")));
+    }
+
+    @Test
+    void testSinglePartTableFunctionWithoutDefaults()
+    {
+        String query = "SELECT * FROM TABLE(sequence(start => 1, stop => 3))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testSinglePartTableFunctionIgnoresDefaults()
+    {
+        // Trino resolves a single-part table function name through the SQL path, not the session catalog and schema
+        String query = "SELECT * FROM TABLE(exclude_columns(input => TABLE(c.s.u), columns => DESCRIPTOR(a)))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("hive");
+        when(mockRequest.getHeaderString(TRINO_SCHEMA_HEADER_NAME)).thenReturn("default");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("c", "s", "u"));
+        assertThat(trinoQueryProperties.getCatalogs()).containsExactly("c");
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testTableFunctionArgumentStillUnqualified()
+    {
+        String query = "SELECT * FROM TABLE(exclude_columns(input => TABLE(orders), columns => DESCRIPTOR(a)))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("orders")));
+    }
+
+    @Test
+    void testTwoPartTableFunctionUsesDefaultCatalog()
+    {
+        String query = "SELECT * FROM TABLE(system.sequence(start => 1, stop => 3))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("hive");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("hive", "system", "sequence"));
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testTwoPartTableFunctionWithoutDefaults()
+    {
+        // A name with a schema part always belongs to a catalog, which Trino takes from the session
+        String query = "SELECT * FROM TABLE(system.sequence(start => 1, stop => 3))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_FUNCTION, ImmutableSet.of("system.sequence")));
+    }
+
+    @Test
+    void testFullyQualifiedTableFunction()
+    {
+        String query = "SELECT * FROM TABLE(postgresql.system.query(query => 'select 1'))";
+        ContainerRequestContext mockRequest = prepareMockRequest(query);
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("postgresql", "system", "query"));
+        assertThat(trinoQueryProperties.getCatalogs()).containsExactly("postgresql");
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testRenameViewWithUnqualifiedSource()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("ALTER VIEW s.v RENAME TO v2");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.getTables()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("s.v", "v2")));
+    }
+
+    @Test
+    void testNameWithTooManyPartsStillFailsParsing()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM a.b.c.d");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
+        assertThat(trinoQueryProperties.getErrorMessage()).hasValue("Unexpected qualified name: [a, b, c, d]");
+    }
+
+    @Test
+    void testUnqualifiedProcedureDoesNotFailParsing()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("CALL runtime.kill_query('20240101_000000_00000_abcde')");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getQueryId()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_PROCEDURE, ImmutableSet.of("runtime.kill_query")));
+    }
+
+    @Test
+    void testProcedureQualifiedWithDefaultCatalog()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("CALL runtime.kill_query('20240101_000000_00000_abcde')");
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("system");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getQueryId()).hasValue("20240101_000000_00000_abcde");
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).isEmpty();
+    }
+
+    @Test
+    void testShowTablesWithoutDefaults()
+    {
+        // Nothing is written in the SQL, so the unqualified schema reference is an empty name
+        ContainerRequestContext mockRequest = prepareMockRequest("SHOW TABLES");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_SCHEMA, ImmutableSet.of("")));
+    }
+
+    @Test
+    void testShowTablesWithoutDefaultSchema()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SHOW TABLES");
+        when(mockRequest.getHeaderString(TRINO_CATALOG_HEADER_NAME)).thenReturn("hive");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getSchemas()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_SCHEMA, ImmutableSet.of("")));
+    }
+
+    @Test
+    void testShowTablesFromSchemaWithoutDefaults()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SHOW TABLES FROM s");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getSchemas()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_SCHEMA, ImmutableSet.of("s")));
+    }
+
+    @Test
+    void testShowSchemasWithoutDefaults()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SHOW SCHEMAS");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_CATALOG, ImmutableSet.of("")));
+    }
+
+    @Test
+    void testRenameSchemaWithoutDefaults()
+    {
+        // Trino takes the target catalog from the source, so the target is unqualified when the source is
+        ContainerRequestContext mockRequest = prepareMockRequest("ALTER SCHEMA s RENAME TO s2");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getCatalogs()).isEmpty();
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_SCHEMA, ImmutableSet.of("s", "s2")));
+    }
+
+    @Test
+    void testRenameTableWithUnqualifiedSourceAndFullyQualifiedTarget()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("ALTER TABLE a RENAME TO c.s.b");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isTrue();
+        assertThat(trinoQueryProperties.getTables()).containsExactly(QualifiedName.of("c", "s", "b"));
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("a")));
+    }
+
+    @Test
+    void testRenameTableTargetWithTooManyPartsFailsParsing()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("ALTER TABLE c.s.a RENAME TO w.x.y.z");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        assertThat(trinoQueryProperties.isQueryParsingSuccessful()).isFalse();
+        assertThat(trinoQueryProperties.getErrorMessage()).hasValue("Unexpected qualified name: [w, x, y, z]");
+    }
+
+    @Test
+    void testUnqualifiedNamesJsonShape()
+    {
+        // The external router reads this field, so pin the wire format.
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM db.t");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        String json = JsonCodec.jsonCodec(TrinoQueryProperties.class).toJson(trinoQueryProperties).replaceAll("\\s", "");
+        assertThat(json).contains("\"unqualifiedNames\":{\"table\":[\"db.t\"]}");
+    }
+
+    @Test
+    void testNoUnqualifiedNamesJsonShape()
+    {
+        ContainerRequestContext mockRequest = prepareMockRequest("SELECT * FROM c.s.t");
+
+        TrinoQueryProperties trinoQueryProperties = new TrinoQueryProperties(mockRequest, false, 1024 * 1024);
+
+        String json = JsonCodec.jsonCodec(TrinoQueryProperties.class).toJson(trinoQueryProperties).replaceAll("\\s", "");
+        assertThat(json).contains("\"unqualifiedNames\":{}");
+    }
+
+    @Test
+    void testUnqualifiedNamesWithNullValueFromJson()
+    {
+        TrinoQueryProperties trinoQueryProperties = JsonCodec.jsonCodec(TrinoQueryProperties.class).fromJson("{\"unqualifiedNames\":{\"table\":null}}");
+
+        assertThat(trinoQueryProperties.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of()));
+    }
+
+    @Test
+    void testUnqualifiedDdlTargets()
+    {
+        TrinoQueryProperties truncate = new TrinoQueryProperties(prepareMockRequest("TRUNCATE TABLE t"), false, 1024 * 1024);
+        assertThat(truncate.isQueryParsingSuccessful()).isTrue();
+        assertThat(truncate.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("t")));
+
+        TrinoQueryProperties comment = new TrinoQueryProperties(prepareMockRequest("COMMENT ON COLUMN s.t.a IS 'x'"), false, 1024 * 1024);
+        assertThat(comment.isQueryParsingSuccessful()).isTrue();
+        assertThat(comment.getUnqualifiedNames()).containsExactly(entry(UNQUALIFIED_TABLE, ImmutableSet.of("s.t")));
+    }
+
+    @Test
+    void testExecuteImmediateBoundBody()
+    {
+        String query = "EXECUTE IMMEDIATE 'SELECT * FROM c.s.t -- comment\nWHERE a = ? AND b = ''?''' USING 'x'";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertThat(properties.isQueryParsingSuccessful()).isTrue();
+        assertThat(properties.getBody()).isEqualTo("SELECT * FROM c.s.t -- comment\nWHERE a = ? AND b = '?'");
+        assertBoundBody(properties, "SELECT * FROM c.s.t WHERE a = 'x' AND b = '?'");
+        assertThat(properties.getTables()).containsExactly(QualifiedName.of("c", "s", "t"));
+    }
+
+    @Test
+    void testExecutePreparedStatementBoundBody()
+    {
+        ContainerRequestContext request = prepareMockRequest("EXECUTE stmt USING 1, DATE '2026-01-01'");
+        request.getHeaders().add(
+                TRINO_PREPARED_STATEMENT_HEADER_NAME,
+                "stmt=" + URLEncoder.encode("SELECT * FROM c.s.t WHERE a = ? AND dt = ?", StandardCharsets.UTF_8));
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(request, false, 1024 * 1024);
+
+        assertThat(properties.isQueryParsingSuccessful()).isTrue();
+        assertThat(properties.getBody()).isEqualTo("SELECT * FROM c.s.t WHERE a = ? AND dt = ?");
+        assertBoundBody(properties, "SELECT * FROM c.s.t WHERE a = 1 AND dt = DATE '2026-01-01'");
+    }
+
+    @Test
+    void testExecuteBoundInSourceOrder()
+    {
+        // Like Trino, the markers are bound in the order they appear in the text, including subqueries and LIMIT
+        String query = "EXECUTE IMMEDIATE 'SELECT * FROM c.s.t WHERE a IN (SELECT b FROM c.s.u WHERE c = ?) AND d = ? LIMIT ?' USING 'x', 1 + 2, 10";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT * FROM c.s.t WHERE a IN (SELECT b FROM c.s.u WHERE c = 'x') AND d = (1 + 2) LIMIT 10");
+    }
+
+    @Test
+    void testExecuteOrdinalPositionsStayConstants()
+    {
+        // ORDER BY 2 would sort by the second column, but Trino sorts ORDER BY ? bound to 2 by the constant 2
+        String query = "EXECUTE IMMEDIATE 'SELECT a, count(*) FROM c.s.t GROUP BY ? ORDER BY ?' USING 1, 2";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT a, count(*) FROM c.s.t GROUP BY CAST(1 AS bigint) ORDER BY CAST(2 AS bigint)");
+    }
+
+    @Test
+    void testExecuteOrdinalPositionInSetOperation()
+    {
+        String query = "EXECUTE IMMEDIATE 'SELECT a FROM c.s.t UNION ALL SELECT b FROM c.s.u ORDER BY ?' USING 1";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT a FROM c.s.t UNION ALL SELECT b FROM c.s.u ORDER BY CAST(1 AS bigint)");
+    }
+
+    @Test
+    void testExecuteParameterOutsideOrdinalPositionIsNotWrapped()
+    {
+        // A window ORDER BY and a non-literal sort key take no output column position
+        String query = "EXECUTE IMMEDIATE 'SELECT row_number() OVER (ORDER BY ?) FROM c.s.t ORDER BY ? + 0' USING 1, 2";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT row_number() OVER (ORDER BY 1) FROM c.s.t ORDER BY 2 + 0");
+    }
+
+    @Test
+    void testExecuteWithoutParametersBoundBody()
+    {
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest("EXECUTE IMMEDIATE 'SELECT * FROM c.s.t'"), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT * FROM c.s.t");
+    }
+
+    @Test
+    void testExecuteParameterAfterSupplementaryCharacter()
+    {
+        // The parser counts columns in code points
+        String query = "EXECUTE IMMEDIATE 'SELECT \"\uD83D\uDE00\" FROM c.s.t WHERE a = ?' USING 1";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertBoundBody(properties, "SELECT \"\uD83D\uDE00\" FROM c.s.t WHERE a = 1");
+    }
+
+    @Test
+    void testExecuteParameterCountMismatchHasNoBoundBody()
+    {
+        // Trino reports a wrong number of parameters during analysis, so this is not a parsing failure
+        String query = "EXECUTE IMMEDIATE 'SELECT * FROM c.s.t WHERE a = ? AND b = ?' USING 1";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertThat(properties.isQueryParsingSuccessful()).isTrue();
+        assertThat(properties.getBody()).isEqualTo("SELECT * FROM c.s.t WHERE a = ? AND b = ?");
+        assertThat(properties.getBoundBody()).isEmpty();
+        assertThat(properties.getTables()).containsExactly(QualifiedName.of("c", "s", "t"));
+    }
+
+    @Test
+    void testExecuteBoundStatementThatIsNotSqlHasNoBoundBody()
+    {
+        // Trino evaluates LIMIT ? as any constant, but LIMIT CAST(10 AS bigint) is not valid SQL
+        String query = "EXECUTE IMMEDIATE 'SELECT * FROM c.s.t LIMIT ?' USING CAST(10 AS bigint)";
+
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest(query), false, 1024 * 1024);
+
+        assertThat(properties.isQueryParsingSuccessful()).isTrue();
+        assertThat(properties.getBoundBody()).isEmpty();
+        assertThat(properties.getTables()).containsExactly(QualifiedName.of("c", "s", "t"));
+    }
+
+    @Test
+    void testNoBoundBodyForOtherStatements()
+    {
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest("SELECT * FROM c.s.t"), false, 1024 * 1024);
+
+        assertThat(properties.getBoundBody()).isEmpty();
+    }
+
+    @Test
+    void testBoundBodyJsonShape()
+    {
+        TrinoQueryProperties properties = new TrinoQueryProperties(prepareMockRequest("EXECUTE IMMEDIATE 'SELECT ?' USING 'x'"), false, 1024 * 1024);
+
+        String json = JsonCodec.jsonCodec(TrinoQueryProperties.class).toJson(properties);
+        assertThat(json).contains("\"boundBody\":\"SELECT 'x'\"");
+    }
+
+    private static void assertBoundBody(TrinoQueryProperties properties, @Language("SQL") String expectedSql)
+    {
+        assertThat(properties.getBoundBody()).hasValue(SqlFormatter.formatSql(new SqlParser().createStatement(expectedSql)).stripTrailing());
     }
 
     private ContainerRequestContext prepareMockRequest(String query)

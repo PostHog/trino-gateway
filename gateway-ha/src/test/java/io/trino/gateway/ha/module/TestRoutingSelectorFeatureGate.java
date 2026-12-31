@@ -20,9 +20,11 @@ import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import io.trino.gateway.ha.config.RulesExternalConfiguration;
 import io.trino.gateway.ha.config.RulesType;
 import io.trino.gateway.ha.router.ExternalRoutingGroupSelector;
-import io.trino.gateway.ha.router.FileBasedRoutingGroupSelector;
+import io.trino.gateway.ha.router.FileRoutingRulesStore;
 import io.trino.gateway.ha.router.HostnameRoutingGroupSelector;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.RoutingRulesStore;
+import io.trino.gateway.ha.router.RulesEngineRoutingGroupSelector;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import org.junit.jupiter.api.Test;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.weakref.jmx.MBeanExporter;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -87,7 +90,7 @@ class TestRoutingSelectorFeatureGate
         external.setUrlPath("http://router.example.test/route");
         configuration.getRoutingRules().setRulesExternalConfiguration(external);
         HttpClient httpClient = mock(HttpClient.class);
-        RoutingGroupSelector selector = HaGatewayProviderModule.getRoutingGroupSelector(httpClient, configuration);
+        RoutingGroupSelector selector = provider(configuration, httpClient);
         assertThat(selector).isInstanceOf(HostnameRoutingGroupSelector.class);
         assertThat(selector.findRoutingDestination(request("tenant.example.test")).routingGroup()).isEqualTo("hostname-pool");
         assertThatThrownBy(() -> selector.findRoutingDestination(request("unknown.example.test")))
@@ -113,7 +116,7 @@ class TestRoutingSelectorFeatureGate
         configuration.getRoutingRules().setRulesConfigPath(rules.toString());
         configuration.getRequestAnalyzerConfig().setAnalyzeRequest(false);
         RoutingGroupSelector selector = provider(configuration);
-        assertThat(selector).isInstanceOf(FileBasedRoutingGroupSelector.class);
+        assertThat(selector).isInstanceOf(RulesEngineRoutingGroupSelector.class);
         assertThat(selector.findRoutingDestination(request("unknown.example.test")).routingGroup()).isEqualTo("file-group");
     }
 
@@ -167,7 +170,16 @@ class TestRoutingSelectorFeatureGate
     private static RoutingGroupSelector provider(HaGatewayConfiguration configuration)
             throws Exception
     {
-        return HaGatewayProviderModule.getRoutingGroupSelector(mock(HttpClient.class), configuration);
+        return provider(configuration, mock(HttpClient.class));
+    }
+
+    private static RoutingGroupSelector provider(HaGatewayConfiguration configuration, HttpClient httpClient)
+    {
+        RoutingRulesStore store = new FileRoutingRulesStore(configuration.getRoutingRules().getRulesConfigPath());
+        return HaGatewayProviderModule.getRoutingGroupSelector(
+                httpClient,
+                configuration,
+                HaGatewayProviderModule.getRulesEngineRoutingGroupSelector(configuration, store, mock(MBeanExporter.class)));
     }
 
     private static HttpServletRequest request(String hostname)

@@ -45,7 +45,9 @@ public class HaGatewayConfiguration
     private GatewayCookieConfiguration gatewayCookieConfiguration = new GatewayCookieConfiguration();
     private List<String> statementPaths = ImmutableList.of(V1_STATEMENT_PATH);
     private boolean includeClusterHostInResponse;
+    private ProxyRequestConfiguration proxyRequestConfiguration = new ProxyRequestConfiguration();
     private ProxyResponseConfiguration proxyResponseConfiguration = new ProxyResponseConfiguration();
+    private WriteBufferConfiguration writeBuffer = new WriteBufferConfiguration();
     private RequestAnalyzerConfig requestAnalyzerConfig = new RequestAnalyzerConfig();
     private UIConfiguration uiConfiguration = new UIConfiguration();
     private DatabaseCacheConfiguration databaseCache = new DatabaseCacheConfiguration();
@@ -262,6 +264,26 @@ public class HaGatewayConfiguration
     public void setIncludeClusterHostInResponse(boolean includeClusterHostInResponse)
     {
         this.includeClusterHostInResponse = includeClusterHostInResponse;
+    }
+
+    public WriteBufferConfiguration getWriteBuffer()
+    {
+        return writeBuffer;
+    }
+
+    public void setWriteBuffer(WriteBufferConfiguration writeBuffer)
+    {
+        this.writeBuffer = writeBuffer;
+    }
+
+    public ProxyRequestConfiguration getProxyRequestConfiguration()
+    {
+        return this.proxyRequestConfiguration;
+    }
+
+    public void setProxyRequestConfiguration(ProxyRequestConfiguration proxyRequestConfiguration)
+    {
+        this.proxyRequestConfiguration = proxyRequestConfiguration;
     }
 
     public ProxyResponseConfiguration getProxyResponseConfiguration()

@@ -382,10 +382,8 @@ public final class TransactionLifecycleStats
         requestLog(persisted ? Event.MARK_UNCERTAIN_SUCCEEDED : Event.MARK_UNCERTAIN_FAILED, admission, status);
     }
 
-    /**
-     * @param swept true when the maintenance sweep settled an admission already marked uncertain,
-     *         false when a failed request settled it directly
-     */
+    /// @param swept true when the maintenance sweep settled an admission already marked uncertain,
+    ///         false when a failed request settled it directly
     void superseded(Admission admission, boolean swept)
     {
         (swept ? sweptSupersededAdmissions : supersededAdmissions).update(1);
@@ -520,10 +518,8 @@ public final class TransactionLifecycleStats
         return sweptSupersededAdmissions;
     }
 
-    /**
-     * Counts sweep runs that failed or left some admission unsettled, at most once per run.
-     * A failing sweep leaves superseded admissions blocking drain, so alert on a sustained rate.
-     */
+    /// Counts sweep runs that failed or left some admission unsettled, at most once per run.
+    /// A failing sweep leaves superseded admissions blocking drain, so alert on a sustained rate.
     void supersededSweepFailed()
     {
         supersededSweepFailures.update(1);
