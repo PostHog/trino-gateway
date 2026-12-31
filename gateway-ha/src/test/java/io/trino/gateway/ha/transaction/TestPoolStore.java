@@ -655,6 +655,13 @@ class TestPoolStore
         assertThat(replay.leadSurge()).isEqualTo(2);
         assertThat(replay.canaryRevision()).isEqualTo("r-2");
 
+        // A result recorded before these fields existed can still be replayed.
+        database.useHandle(handle -> handle.execute(
+                "UPDATE pool_operation SET result = (result::jsonb - 'leadSurge' - 'leadInUse' - 'canaryServing' - 'canaryRevision')::json WHERE operation_id = 'op-canary'"));
+        PoolStore.PoolState olderReplay = second.configurePool(POOL, guard("op-canary", "configure"), spec, false);
+        assertThat(olderReplay.leadSurge()).isZero();
+        assertThat(olderReplay.canaryRevision()).isEmpty();
+
         // A spec that omits both fields clears them.
         PoolStore.PoolState cleared = first.configurePool(POOL, guard("op-cleared", "configure"), new PoolSpec("POOLED", 3, 3, 1, 1, "r-1", false), false);
         assertThat(cleared.leadSurge()).isZero();

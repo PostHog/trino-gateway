@@ -24,9 +24,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static io.trino.gateway.ha.util.TestcontainersUtils.createPostgreSqlContainer;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestDatabaseMigrationsPostgreSql
         extends BaseTestDatabaseMigrationsWithLegacySchema
@@ -59,45 +64,65 @@ final class TestDatabaseMigrationsPostgreSql
     public void testLegacyForkHistoryIsRenumbered()
     {
         // The previous numbering: V7-V19, after this fork's own V5 (oauth_id) and upstream's V6
-        verifyLegacyForkHistory(7, FORK_MIGRATIONS.size(), true);
+        verifyLegacyForkHistory(7, 7, FORK_MIGRATIONS.size(), true);
+    }
+
+    @Test
+    public void testPartialForkHistoryIsRenumbered()
+    {
+        verifyLegacyForkHistory(7, 7, 9, true);
+    }
+
+    @Test
+    public void testTwiceRenumberedForkHistoryIsRenumbered()
+    {
+        // Started as V5-V12, then moved to V7-V14 by a build that kept the old script names, and extended to V19
+        verifyLegacyForkHistory(7, 5, FORK_MIGRATIONS.size(), true);
+    }
+
+    @Test
+    public void testConcurrentMigrationsOfLegacyHistory()
+            throws Exception
+    {
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            createLegacyForkHistory(7, 7, FORK_MIGRATIONS.size(), true);
+            Future<?> first = executor.submit(() -> FlywayMigration.migrate(dataStoreConfiguration()));
+            Future<?> second = executor.submit(() -> FlywayMigration.migrate(dataStoreConfiguration()));
+            // A gateway waiting for the migration lock must not block the concurrent index builds of the other one
+            first.get(1, MINUTES);
+            second.get(1, MINUTES);
+            verifyMigratedHistory();
+            verifyGatewaySchema();
+        }
+        finally {
+            dropAllTables();
+        }
+    }
+
+    @Test
+    public void testRenumberingFailureIsReported()
+    {
+        try {
+            jdbi.useHandle(handle -> handle.execute("CREATE TABLE flyway_schema_history (unexpected INT)"));
+            assertThatThrownBy(() -> FlywayMigration.migrate(dataStoreConfiguration()))
+                    .hasMessage("Failed to renumber legacy fork migrations");
+        }
+        finally {
+            jdbi.useHandle(handle -> handle.execute("DROP TABLE IF EXISTS flyway_schema_history"));
+        }
     }
 
     @Test
     public void testOldestForkHistoryIsRenumbered()
     {
         // The original numbering: V5-V12, before upstream's V5 and V6 were merged
-        verifyLegacyForkHistory(5, 8, false);
+        verifyLegacyForkHistory(5, 5, 8, false);
     }
 
-    private void verifyLegacyForkHistory(int firstLegacyVersion, int appliedForkMigrations, boolean oauth2RoutingApplied)
+    private void verifyLegacyForkHistory(int firstLegacyVersion, int firstScriptVersion, int appliedForkMigrations, boolean oauth2RoutingApplied)
     {
         try {
-            jdbi.useHandle(handle -> {
-                handle.execute("CREATE TABLE flyway_schema_history (installed_rank INT, version VARCHAR(50), description VARCHAR(200), type VARCHAR(20), script VARCHAR(1000), checksum INT, installed_by VARCHAR(100), installed_on TIMESTAMP, execution_time INT, success BOOLEAN)");
-                for (String script : List.of(
-                        "V1__create_schema.sql",
-                        "V2__add_routingGroup_to_query_history.sql",
-                        "V3__add_externalUrl_to_query_history.sql",
-                        "V4__update_query_text_column_type.sql")) {
-                    applyLegacyMigration(handle, Integer.parseInt(script.substring(1, 2)), script, readMigration(script));
-                }
-                if (oauth2RoutingApplied) {
-                    applyLegacyMigration(handle, 5, "V5__add_oauth2_routing.sql",
-                            """
-                            CREATE TABLE oauth2_routing (oauth_id VARCHAR(256) PRIMARY KEY, backend_url VARCHAR(256), created BIGINT);
-                            CREATE INDEX oauth2_routing_created_idx ON oauth2_routing(created);
-                            """);
-                    applyLegacyMigration(handle, 6, "V6__add_tags_to_gateway_backend.sql", readMigration("V6__add_tags_to_gateway_backend.sql"));
-                }
-                for (int i = 0; i < appliedForkMigrations; i++) {
-                    String name = FORK_MIGRATIONS.get(i);
-                    applyLegacyMigration(
-                            handle,
-                            firstLegacyVersion + i,
-                            "V%s__%s.sql".formatted(firstLegacyVersion + i, name),
-                            readMigration("V%s__%s.sql".formatted(FIRST_FORK_VERSION + i, name)));
-                }
-            });
+            createLegacyForkHistory(firstLegacyVersion, firstScriptVersion, appliedForkMigrations, oauth2RoutingApplied);
 
             FlywayMigration.migrate(dataStoreConfiguration());
 
@@ -113,6 +138,37 @@ final class TestDatabaseMigrationsPostgreSql
         finally {
             dropAllTables();
         }
+    }
+
+    private void createLegacyForkHistory(int firstLegacyVersion, int firstScriptVersion, int appliedForkMigrations, boolean oauth2RoutingApplied)
+    {
+        jdbi.useHandle(handle -> {
+            handle.execute("CREATE TABLE flyway_schema_history (installed_rank INT, version VARCHAR(50), description VARCHAR(200), type VARCHAR(20), script VARCHAR(1000), checksum INT, installed_by VARCHAR(100), installed_on TIMESTAMP, execution_time INT, success BOOLEAN)");
+            for (String script : List.of(
+                    "V1__create_schema.sql",
+                    "V2__add_routingGroup_to_query_history.sql",
+                    "V3__add_externalUrl_to_query_history.sql",
+                    "V4__update_query_text_column_type.sql")) {
+                applyLegacyMigration(handle, Integer.parseInt(script.substring(1, 2)), script, readMigration(script));
+            }
+            if (oauth2RoutingApplied) {
+                applyLegacyMigration(handle, 5, "V5__add_oauth2_routing.sql",
+                        """
+                        CREATE TABLE oauth2_routing (oauth_id VARCHAR(256) PRIMARY KEY, backend_url VARCHAR(256), created BIGINT);
+                        CREATE INDEX oauth2_routing_created_idx ON oauth2_routing(created);
+                        INSERT INTO oauth2_routing (oauth_id, backend_url, created) VALUES ('raw-id', 'http://trino', 1);
+                        """);
+                applyLegacyMigration(handle, 6, "V6__add_tags_to_gateway_backend.sql", readMigration("V6__add_tags_to_gateway_backend.sql"));
+            }
+            for (int i = 0; i < appliedForkMigrations; i++) {
+                String name = FORK_MIGRATIONS.get(i);
+                applyLegacyMigration(
+                        handle,
+                        firstLegacyVersion + i,
+                        "V%s__%s.sql".formatted((i < 8 ? firstScriptVersion : firstLegacyVersion) + i, name),
+                        readMigration("V%s__%s.sql".formatted(FIRST_FORK_VERSION + i, name)));
+            }
+        });
     }
 
     private void verifyMigratedHistory()

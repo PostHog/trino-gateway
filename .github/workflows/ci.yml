@@ -36,8 +36,7 @@ env:
 
 jobs:
   check-commit-messages:
-    # Upstream sync branches carry upstream's own commits, which cannot be reworded here
-    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'merge-upstream')
+    if: github.event_name == 'pull_request'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -64,7 +63,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install required Java distribution
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ matrix.java-version }}
           cache: 'maven'
@@ -75,7 +74,7 @@ jobs:
       # Pull request runs never publish, so they skip the upload.
       - name: Upload the tested gateway-ha jar
         if: github.event_name != 'pull_request' && matrix['java-version'] == 25 && matrix['java-distribution'] == 'corretto'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-ha-jar
           path: gateway-ha/target/gateway-ha-*-jar-with-dependencies.jar
@@ -89,7 +88,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install required Java distribution
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 25
           cache: 'maven'
@@ -107,7 +106,7 @@ jobs:
         run: PATH="$PWD/target/node:$PATH" pnpm run test
       - name: Upload test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webapp-test-report
           path: webapp/playwright-report/
@@ -132,7 +131,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 25

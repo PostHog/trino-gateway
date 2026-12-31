@@ -26,6 +26,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 
 public class FlywayMigration
@@ -46,6 +47,7 @@ public class FlywayMigration
             "pool_canary_lead",
             "affinity_tenant_admissions",
             "open_transaction_binding_index");
+    private static final String UNDEFINED_TABLE = "42P01";
     private static final int FIRST_FORK_VERSION = 9;
     private static final int[] LEGACY_FIRST_FORK_VERSIONS = {5, 7};
 
@@ -92,7 +94,9 @@ public class FlywayMigration
                 fluentConfiguration.getConfigurationExtension(PostgreSQLConfigurationExtension.class).setTransactionalLock(false);
             }
             Flyway flyway = fluentConfiguration.load();
-            renumberLegacyForkMigrations(config);
+            if (postgres) {
+                renumberLegacyForkMigrations(config);
+            }
             flyway.repair();
             migrateLegacyOAuth2RoutingSchema(config);
             MigrateResult migrations = flyway.migrate();
@@ -116,6 +120,10 @@ public class FlywayMigration
                 return;
             }
             try (Statement statement = connection.createStatement()) {
+                if (config.getJdbcUrl().startsWith("jdbc:postgresql:")) {
+                    // Fail this startup, which is retried, rather than block the running gateways behind a waiting lock
+                    statement.execute("SET lock_timeout = '10s'");
+                }
                 statement.execute("DELETE FROM oauth2_routing");
                 statement.execute(mysql ?
                         "ALTER TABLE oauth2_routing CHANGE COLUMN oauth_id pin_key VARCHAR(256) NOT NULL" :
@@ -154,16 +162,41 @@ public class FlywayMigration
     private record MigrationLock(Connection connection)
     {
         private static final MigrationLock NONE = new MigrationLock(null);
+        private static final Duration RETRY_INTERVAL = Duration.ofMillis(500);
 
         private static MigrationLock acquire(DataStoreConfiguration config)
         {
             try {
                 Connection connection = java.sql.DriverManager.getConnection(config.getJdbcUrl(), config.getUser(), config.getPassword());
-                connection.createStatement().execute("SELECT pg_advisory_lock(7272727, 7272727)");
-                return new MigrationLock(connection);
+                try {
+                    // Do not wait inside pg_advisory_lock. CREATE INDEX CONCURRENTLY waits for every running statement
+                    // with a snapshot, so the gateway that holds this lock would wait for this one forever.
+                    while (!tryLock(connection)) {
+                        Thread.sleep(RETRY_INTERVAL);
+                    }
+                    return new MigrationLock(connection);
+                }
+                catch (SQLException | InterruptedException e) {
+                    connection.close();
+                    throw e;
+                }
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted while waiting for the flyway migration lock", e);
             }
             catch (SQLException e) {
                 throw new RuntimeException("Failed to acquire flyway migration lock", e);
+            }
+        }
+
+        private static boolean tryLock(Connection connection)
+                throws SQLException
+        {
+            try (Statement statement = connection.createStatement();
+                    ResultSet result = statement.executeQuery("SELECT pg_try_advisory_lock(7272727, 7272727)")) {
+                result.next();
+                return result.getBoolean(1);
             }
         }
 
@@ -213,7 +246,10 @@ public class FlywayMigration
             }
         }
         catch (SQLException e) {
-            // Table does not exist yet (fresh database) — nothing to renumber.
+            if (!UNDEFINED_TABLE.equals(e.getSQLState())) {
+                throw new RuntimeException("Failed to renumber legacy fork migrations", e);
+            }
+            // Fresh database, so there is nothing to renumber
             log.debug("Skipping flyway history renumbering: %s", e.getMessage());
         }
     }

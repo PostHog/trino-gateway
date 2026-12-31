@@ -111,6 +111,7 @@ final class TestProxyRequestHandler
     private static final String BASE_PATH_ROUTING_GROUP = "base-path";
     private static final String BASE_PATH_SPOOLED_SEGMENT_ENDPOINT = "/v1/spooled/download/segment-base-path";
     private static final String SPOOLED_QUERY_ID = "20260828_100000_00001_abcde";
+    private static final String BASE_PATH_QUERY_ID = "20260828_100000_00002_abcde";
     private static final String SPOOLED_NEXT_URI_PATH = V1_STATEMENT_PATH + "/executing/" + SPOOLED_QUERY_ID + "/x/1";
     private static final String SPOOLED_NEXT_URI_BODY =
             """
@@ -171,6 +172,12 @@ final class TestProxyRequestHandler
                     return new MockResponse().setResponseCode(200)
                             .setHeader(CONTENT_TYPE, JSON_UTF_8)
                             .setBody(SPOOLED_NEXT_URI_BODY);
+                }
+
+                if (request.getMethod().equals("POST") && request.getPath().equals(BASE_PATH + V1_STATEMENT_PATH)) {
+                    return new MockResponse().setResponseCode(200)
+                            .setHeader(CONTENT_TYPE, JSON_UTF_8)
+                            .setBody(SPOOLED_NEXT_URI_BODY.replace(SPOOLED_QUERY_ID, BASE_PATH_QUERY_ID));
                 }
 
                 if (request.getMethod().equals("HEAD") && request.getPath().equals(HEAD_ENDPOINT)) {
@@ -465,6 +472,24 @@ final class TestProxyRequestHandler
             assertThat(body).contains("http://localhost/v1/spooled/download/token1" + parameters);
             assertThat(body).contains("http://localhost/v1/spooled/ack/token1" + parameters);
             assertThat(body).contains("http://localhost/v1/statement/executing/" + SPOOLED_QUERY_ID + "/x/2\"");
+        }
+    }
+
+    @Test
+    void testSpooledSegmentUrisRewrittenForBackendWithBasePath()
+            throws Exception
+    {
+        Request request = new Request.Builder().url("http://localhost:" + routerPort + V1_STATEMENT_PATH)
+                .post(RequestBody.create("SELECT 1", MEDIA_TYPE))
+                .header(ROUTING_GROUP_HEADER, BASE_PATH_ROUTING_GROUP)
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(200);
+            assertThat(response.body()).isNotNull();
+            String parameters = "?queryId=" + BASE_PATH_QUERY_ID + "&spooledBackend=custom-base-path\"";
+            assertThat(response.body().string())
+                    .contains("http://localhost/v1/spooled/download/token1" + parameters)
+                    .contains("http://localhost/v1/spooled/ack/token1" + parameters);
         }
     }
 

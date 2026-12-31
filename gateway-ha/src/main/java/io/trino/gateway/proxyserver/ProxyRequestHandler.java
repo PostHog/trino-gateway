@@ -288,7 +288,8 @@ public class ProxyRequestHandler
                         }, directExecutor());
             }
 
-            if (statementPaths.stream().anyMatch(request.getUri().getPath()::startsWith)) {
+            // As above, the client request path is checked, because the backend URI starts with any base path of proxyTo
+            if (statementPaths.stream().anyMatch(servletRequest.getRequestURI()::startsWith)) {
                 if (request.getMethod().equals(HttpMethod.POST)) {
                     Optional<String> username = ((TrinoRequestUser) servletRequest.getAttribute(TRINO_REQUEST_USER)).getUser();
                     future = future.transform(response -> recordBackendForQueryId(request, response, username, routingDestination), executor);
